@@ -1,6 +1,10 @@
 EE_BIN = psxcore.elf
 .DEFAULT_GOAL := all
 FILE_MODULES = iomanX fileXio ps2dev9 bdm bdmfs_fatfs ata_bd usbd usbmass_bd poweroff psxcore_powerbutton psxcore_nativegate psxcore_filebridge psxcore_iomanx bdma_usb_fs bdma_usb_bd bdma_ata_fs bdma_ata_bd psxcore_massproxy
+NP_MMCE_READONLY ?= 0
+ifeq ($(NP_MMCE_READONLY),1)
+FILE_MODULES += sio2man mmceman psxcore_cardread
+endif
 EE_OBJS = reverbexact.o main.o startup_failure.o file_storage.o file.o file_patch.o vcd.o sha1.o transfer.o hooks.o memoryaccess.o memoryaccess_asm.o returndelay.o gtecolor.o rgb24.o gp0.o loopcycles.o codeguard_asm.o codeguard.o boot_elf.o boot_sha256.o compat.o launch.o patch.o runtime_corrections.o $(addsuffix _irx.o,$(FILE_MODULES))
 EE_INCS = -I../../include
 EE_OBJS += gamepatches.o
@@ -29,6 +33,7 @@ NP_PACKET_FIXED_PADDING ?= 1
 NP_GTE_MATRIX_MODES ?= 1
 EE_OBJS += loaderretire.o gamepatches/rayman2.o
 EE_CFLAGS = -O2 -Wall -Wextra -Werror
+EE_CFLAGS += -DNP_MMCE_READONLY=$(NP_MMCE_READONLY)
 EE_CFLAGS += -DNP_PACKET_FIXED_PADDING=$(NP_PACKET_FIXED_PADDING)
 EE_CFLAGS += -DNP_GTE_MATRIX_MODES=$(NP_GTE_MATRIX_MODES)
 NP_MEMORY_ACCESS_ADAPTER ?= 1
@@ -144,6 +149,9 @@ $(EE_BIN): linkfile
 	$(PS2SDK)/bin/bin2c $< $@ $*_irx
 psxcore_filebridge_irx.c: ../psxcore_filebridge.irx
 	$(PS2SDK)/bin/bin2c $< $@ psxcore_filebridge_irx
+psxcore_cardread_irx.c: ../psxcore_cardread.irx
+	$(PS2SDK)/bin/bin2c $< $@ psxcore_cardread_irx
+file_storage.o: ../../include/psxcore_mmce.h
 psxcore_nativegate_irx.c: ../psxcore_nativegate.irx
 	$(PS2SDK)/bin/bin2c $< $@ psxcore_nativegate_irx
 psxcore_powerbutton_irx.c: ../psxcore_powerbutton.irx

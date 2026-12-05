@@ -4,6 +4,11 @@ IOP_OBJS = bridge.o native.o worker.o file.o vcd.o boot_sha256.o imports.o
 IOP_OBJS_DIR = ../../build/filebridge/
 IOP_INCS = -I../../include
 IOP_CFLAGS = -O2 -Wall -Wextra -Werror -DNP_FILE_IO_ONLY -DIOMANX_OLD_NAME_ADDDELDRV=0
+NP_MMCE_READONLY ?= 0
+IOP_CFLAGS += -DNP_MMCE_READONLY=$(NP_MMCE_READONLY)
+ifeq ($(NP_MMCE_READONLY),1)
+IOP_OBJS += card_commit.o
+endif
 NP_CD_SWAP ?= 1
 IOP_CFLAGS += -DNP_CD_SWAP=$(NP_CD_SWAP)
 ifeq ($(NP_CD_SWAP),1)
@@ -26,6 +31,8 @@ $(IOP_OBJS_DIR)boot_sha256.o: ../../src/boot_sha256.c ../../include/psxcore_boot
 	$(IOP_CC) $(IOP_CFLAGS) $(IOP_INCS) -c $< -o $@
 
 $(IOP_OBJS_DIR)bridge.o: disc_tail.h
+$(IOP_OBJS_DIR)bridge.o: ../../include/psxcore_mmce.h ../../include/psxcore_boot.h card_commit.h
+$(IOP_OBJS_DIR)card_commit.o: card_commit.h irx_imports.h ../cardread/card_bus.h ../../include/psxcore_mmce.h
 ifeq ($(NP_CD_SWAP),1)
 $(IOP_OBJS_DIR)bridge.o: ../../include/psxcore_discset.h ../../include/psxcore_cdtoc.h
 endif

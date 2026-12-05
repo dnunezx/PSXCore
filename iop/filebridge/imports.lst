@@ -45,6 +45,23 @@ I_GetThreadId
 I_ReferThreadStatus
 I_DelayThread
 thbase_IMPORTS_end
+#if NP_MMCE_READONLY
+sysmem_IMPORTS_start
+I_AllocSysMemory
+sysmem_IMPORTS_end
+intrman_IMPORTS_start
+I_CpuSuspendIntr
+I_CpuResumeIntr
+intrman_IMPORTS_end
+static struct irx_import_table _imp_loadcore
+    __attribute__((section(".text\n\t#"),unused))={
+    .magic=IMPORT_MAGIC,.version=IRX_VER(1,1),
+    .name={'l','o','a','d','c','o','r','e'},
+};
+I_QueryLibraryEntryTable
+I_GetLoadcoreInternalData
+loadcore_IMPORTS_end
+#endif
 /* Validated native code entry; independent of the private SDK registry. */
 DECLARE_IMPORT_TABLE(psxnat, 1, 1)
 DECLARE_IMPORT(4, np_file_native_adddrv)

@@ -3,6 +3,9 @@
 #include "startup_diag.h"
 #include "psxcore_hash.h"
 #include "psxcore_boot.h"
+#if NP_MMCE_READONLY
+#include "psxcore_mmce.h"
+#endif
 #include <limits.h>
 #ifdef NP_HOST_TEST
 #include "file_storage_stub.h"
@@ -49,6 +52,23 @@ MODULE(poweroff);
 MODULE(psxcore_powerbutton);
 MODULE(psxcore_iomanx);
 MODULE(bdma_usb_fs);MODULE(bdma_usb_bd);MODULE(bdma_ata_fs);MODULE(bdma_ata_bd);MODULE(psxcore_massproxy);
+#if NP_MMCE_READONLY
+MODULE(sio2man);MODULE(mmceman);MODULE(psxcore_cardread);
+enum { CARD0_FILE, CARD0_PHYSICAL, CARD0_MMCE, CARD0_MMCE_WRITE, CARD0_PHYSICAL_WRITE };
+static int card0_source;
+static char mmce_game_id[11];
+static unsigned char card_snapshot[NP_FILE_CARD_BYTES] __attribute__((aligned(64)));
+
+static int card0_writable(void)
+{
+    return card0_source == CARD0_PHYSICAL_WRITE || card0_source == CARD0_MMCE_WRITE;
+}
+
+static int card0_uses_mmce_selection(void)
+{
+    return card0_source == CARD0_MMCE || card0_source == CARD0_MMCE_WRITE;
+}
+#endif
 static char mounted[8],save_mounted[8];
 static uint32_t selected_backend=NP_FILE_BACKEND_ATA;
 /* Zero inherits the game backend, preserving initial/post-reset defaults. */
@@ -174,8 +194,8 @@ static int iso_sector(int fd,uint64_t bytes,uint32_t lba,unsigned char data[2048
     memcpy(data,raw+start,2048);return 0;
 }
 /* Serial comes from bounded ISO9660 SYSTEM.CNF content, never the filename. */
-static void serial(int fd,uint64_t bytes,char out[16]) {
-    unsigned char data[2048],text[4097];out[0]=0;
+static void serial(int fd,uint64_t bytes,char out[16],int *dashed) {
+    unsigned char data[2048],text[4097];out[0]=0;*dashed=0;
     if(iso_sector(fd,bytes,16,data) || data[0]!=1 || memcmp(data+1,"CD001",5) || data[6]!=1)return;
     const unsigned char *record=data+156;
     if(record[0]<34 || !(record[25]&2) || le32(record+2)!=be32(record+6) || le32(record+10)!=be32(record+14))return;
@@ -213,10 +233,10 @@ static void serial(int fd,uint64_t bytes,char out[16]) {
                     }
                     if(p-start==11) {
                         char candidate[16]={0};memcpy(candidate,text+start,11);
-                        int valid=candidate[4]=='_' && candidate[8]=='.';
+                        int valid=(candidate[4]=='_' || candidate[4]=='-') && candidate[8]=='.';
                         for(unsigned i=0;i<11;++i)if(i!=4 && i!=8)
                             valid&=i<4?(candidate[i]>='A'&&candidate[i]<='Z'):(candidate[i]>='0'&&candidate[i]<='9');
-                        if(valid)memcpy(out,candidate,16);
+                        if(valid){*dashed=candidate[4]=='-';candidate[4]='_';memcpy(out,candidate,16);}
                     }
                     return;
                 }
@@ -261,8 +281,11 @@ static const char *inspect(const char *path,NpFileLaunchRequest *r,int initial) 
     char actual_serial[16]={0};unsigned char actual_header[20];
     if(!error) {
         NpSha1 header;np_sha1_init(&header);np_sha1_update(&header,head,sizeof(head));np_sha1_final(&header,actual_header);
-        serial(fd,bytes,actual_serial);
-        if(!initial && (memcmp(actual_header,r->header_sha1,20) || strcmp(actual_serial,r->serial)))error="file-image-changed";
+        int dashed;
+        serial(fd,bytes,actual_serial,&dashed);
+        /* Older requests left the serial empty for dashed boot filenames. */
+        int serial_differs=strcmp(actual_serial,r->serial) && (r->serial[0] || !dashed);
+        if(!initial && (memcmp(actual_header,r->header_sha1,20) || serial_differs))error="file-image-changed";
     }
     if(fileXioClose(fd)<0 && !error)error="file-image-close";
     if(!error && (fileXioGetStat(path,&after)<0 || after.size!=before.size || after.hisize!=before.hisize ||
@@ -400,6 +423,10 @@ static const char *cards(const NpFileLaunchRequest *r) {
     if(np_file_probe_only)return NULL;
     char path[NP_FILE_PATH_BYTES+16];iox_stat_t st;
     for(unsigned i=0;i<2;++i) {
+#if NP_MMCE_READONLY
+        if (i == 0 && card0_source != CARD0_FILE)
+            continue;
+#endif
         if(join(path,sizeof(path),save_mounted,r->cards[i]))return "file-save-path";
         int e=card(path);
         if(e)return absent(e)?"file-save-card-missing":"file-save-card-invalid";
@@ -566,6 +593,9 @@ int np_file_disc_set_selected(void) {
 #endif
 }
 const char *np_file_prepare(int argc,char **argv,NpFileLaunchRequest *r) {
+#if NP_MMCE_READONLY
+    card0_source = CARD0_FILE;
+#endif
 #if NP_CD_SWAP
     disc_set_path[0]=0;
 #endif
@@ -586,6 +616,12 @@ const char *np_file_prepare(int argc,char **argv,NpFileLaunchRequest *r) {
 #endif
         else if(!strcmp(argv[i],"--file-request") && i+1<argc && !selected && !request_path)request_path=argv[++i];
         else if(!strcmp(argv[i],"--probe-synthetic"))np_file_probe_only=1;
+#if NP_MMCE_READONLY
+        else if(!strcmp(argv[i],"--mmce-card0-readonly") && card0_source == CARD0_FILE)card0_source=CARD0_MMCE;
+        else if(!strcmp(argv[i],"--physical-card0-readonly") && card0_source == CARD0_FILE)card0_source=CARD0_PHYSICAL;
+        else if(!strcmp(argv[i],"--mmce-card0-write") && card0_source == CARD0_FILE)card0_source=CARD0_MMCE_WRITE;
+        else if(!strcmp(argv[i],"--physical-card0-write") && card0_source == CARD0_FILE)card0_source=CARD0_PHYSICAL_WRITE;
+#endif
         else if((!strcmp(argv[i],"--card0") || !strcmp(argv[i],"--card1")) && i+1<argc) {
             unsigned slot=argv[i][6]-'0';
             if(card_seen[slot]++)return "file-launch-arguments";
@@ -644,6 +680,10 @@ const char *np_file_prepare(int argc,char **argv,NpFileLaunchRequest *r) {
     r->disc.backend=selected_backend;r->saves.backend=selected_save_backend?selected_save_backend:selected_backend;
     if(!save_device_seen && r->saves.backend==r->disc.backend)r->saves.device=r->disc.device;
     if((!selected && !request_path) || (request_path && overrides))return "file-launch-arguments";
+#if NP_MMCE_READONLY
+    if (card0_source != CARD0_FILE && (request_path || np_file_probe_only || np_file_disc_set_selected() || card_seen[0]))
+        return "card-snapshot-conflicting-options";
+#endif
     if(!np_file_card_pair_valid(r->cards))return "file-launch-card-paths";
     if(np_file_endpoint_check(&r->disc,0) || np_file_endpoint_check(&r->saves,1))return "file-endpoint-device";
     np_startup_selection(np_file_backend_driver(r->disc.backend),r->disc.device,
@@ -724,6 +764,166 @@ int np_file_read_asset(const NpFileLaunchRequest *r,const char *name,void *targe
     if(memcmp(hash,expected,32)){np_startup_error("asset-hash");return -1;}
     return 0;
 }
+#if NP_MMCE_READONLY
+/* MMCEMAN devctl commands from mmce_cmds.h. The PS2-mode interface is used
+ * only before selection and to verify the return to PS2 mode. */
+enum { MMCEMAN_PING = 1, MMCEMAN_SET_GAME_ID = 8 };
+
+static const char *read_card_snapshot(void)
+{
+    np_startup_operation("Read and validate the selected 128 KiB PS1 card");
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        int fd = fileXioOpen(NP_MMCE_CARD_PATH, FIO_O_RDONLY, 0);
+        if (fd < 0)
+            break;
+        int header = read_all(fd, card_snapshot, 128);
+        int body = header ? -1 : read_all(fd, card_snapshot + 128, sizeof(card_snapshot) - 128);
+        int closed = fileXioClose(fd);
+        if (header) {
+            usleep(250000);
+            continue;
+        }
+        if (body || closed < 0 || !np_file_card_header_valid(card_snapshot, 128))
+            break;
+
+        unsigned char directory[16 * 128] __attribute__((aligned(64)));
+        fd = fileXioOpen(NP_MMCE_CARD_PATH, FIO_O_RDONLY, 0);
+        if (fd < 0)
+            break;
+        int reread = read_all(fd, directory, sizeof(directory));
+        closed = fileXioClose(fd);
+        if (reread || closed < 0 || memcmp(card_snapshot, directory, sizeof(directory)))
+            return "card-snapshot-directory-changed";
+        return NULL;
+    }
+    return "card-snapshot-read";
+}
+
+static int mmce_game_image_digest(unsigned char digest[32])
+{
+    char path[80];
+    snprintf(path, sizeof(path), "mmce1:/MemoryCards/PS1/%s/%s-1.mcd", mmce_game_id, mmce_game_id);
+    int fd = fileXioOpen(path, FIO_O_RDONLY, 0);
+    if (fd < 0)
+        return -1;
+    unsigned char extra;
+    int valid = !read_all(fd, card_snapshot, sizeof(card_snapshot)) &&
+        fileXioRead(fd, &extra, 1) == 0 && np_file_card_header_valid(card_snapshot, 128);
+    int closed = fileXioClose(fd);
+    if (!valid || closed < 0)
+        return -1;
+    np_boot_sha256(card_snapshot, sizeof(card_snapshot), digest);
+    return 0;
+}
+
+static int restore_mmce_ps2_mode(const char *slot)
+{
+    np_startup_operation("Restore the MMCE adapter to PS2 mode");
+    fileXioDevctl(NP_MMCE_CARD_DEVICE, NP_MMCE_CARD_RESET, NULL, 0, NULL, 0);
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        usleep(250000);
+        if (fileXioDevctl(slot, MMCEMAN_PING, NULL, 0, NULL, 0) >= 0) {
+            storage_trace("PSXCORE MMCE adapter restored to PS2 mode\n");
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static const char *capture_mmce_snapshot(void)
+{
+    if (load("mmceman", mmceman_irx, size_mmceman_irx, NULL, 0))
+        return "mmce-snapshot-module-load";
+    const char *slot = "mmce1:";
+    np_startup_operation("Select the PS1 Game ID on physical card slot 2");
+    if (fileXioDevctl(slot, MMCEMAN_PING, NULL, 0, NULL, 0) < 0) {
+        /* A previous writable session may have left the adapter in PS1 mode. */
+        if (fileXioDevctl(NP_MMCE_CARD_DEVICE, NP_MMCE_CARD_PING, NULL, 0, NULL, 0) < 0 ||
+            restore_mmce_ps2_mode(slot) < 0)
+            return "mmce-slot2-ps2-mode-unavailable";
+    }
+
+    unsigned char expected[32];
+    if (card0_source == CARD0_MMCE_WRITE && mmce_game_image_digest(expected) < 0)
+        return "mmce-game-image-missing-or-invalid";
+    np_startup_context("%s, physical slot 2", mmce_game_id);
+    storage_trace("PSXCORE MMCE select game=%s physical-slot=2\n", mmce_game_id);
+
+    int selected = fileXioDevctl(slot, MMCEMAN_SET_GAME_ID, mmce_game_id, sizeof(mmce_game_id), NULL, 0);
+    const char *error = "mmce-snapshot-game-id";
+    if (selected == 0) {
+        /* Selection is asynchronous and the firmware briefly disconnects. */
+        usleep(750000);
+        error = read_card_snapshot();
+    }
+
+    if (!error && card0_source == CARD0_MMCE_WRITE) {
+        unsigned char actual[32];
+        np_boot_sha256(card_snapshot, sizeof(card_snapshot), actual);
+        if (!memcmp(actual, expected, sizeof(actual))) {
+            storage_trace("PSXCORE MMCE game image verified game=%s channel=1\n", mmce_game_id);
+            return NULL;
+        }
+        error = "mmce-selected-card-image-mismatch";
+    }
+
+    return restore_mmce_ps2_mode(slot) < 0 ? "mmce-snapshot-restore-ps2" : error;
+}
+
+const char *np_file_capture_card(const NpFileLaunchRequest *r)
+{
+    if (card0_source == CARD0_FILE)
+        return NULL;
+    int mmce = card0_uses_mmce_selection();
+    if (mmce) {
+        if (!r->serial[0])
+            return "mmce-snapshot-disc-id-missing";
+        /* The VCD parser has checked the canonical AAAA_000.00 spelling. */
+        memcpy(mmce_game_id, r->serial, 8);
+        mmce_game_id[4] = '-';
+        memcpy(mmce_game_id + 8, r->serial + 9, 2);
+        mmce_game_id[10] = 0;
+    }
+    if (card0_writable()) {
+        char pending[NP_CARD_SAVE_PATH_BYTES];
+        iox_stat_t st;
+        np_card_save_path(pending, save_mounted, mmce ? mmce_game_id : NULL, 1);
+        int status = fileXioGetStat(pending, &st);
+        if (status >= 0)
+            return mmce ? "mmce-pending-save-recovery-required" : "ps1-card-pending-save-recovery-required";
+        if (!absent(status))
+            return "physical-card-save-storage-unavailable";
+    }
+    if (load("sio2man", sio2man_irx, size_sio2man_irx, NULL, 0) ||
+        load("psxcore_cardread", psxcore_cardread_irx, size_psxcore_cardread_irx, NULL, 0))
+        return "card-snapshot-module-load";
+
+    const char *error = mmce ? capture_mmce_snapshot() : read_card_snapshot();
+    if (!error && card0_source == CARD0_PHYSICAL_WRITE &&
+        np_card_has_sector_remaps(card_snapshot + NP_CARD_BAD_SECTOR_OFFSET))
+        return "ps1-card-sector-remaps-unsupported";
+    if (!error) {
+        np_startup_done();
+        storage_trace("PSXCORE card snapshot acquired physical-slot=2 bytes=%u source=%s\n",
+            (unsigned)sizeof(card_snapshot), mmce ? "mmce" : "ps1");
+    }
+    return error;
+}
+
+static int publish_card_snapshot(void)
+{
+    NpMmceSnapshotChunk chunk;
+    for (chunk.offset = 0; chunk.offset < sizeof(card_snapshot); chunk.offset += sizeof(chunk.data)) {
+        memcpy(chunk.data, card_snapshot + chunk.offset, sizeof(chunk.data));
+        if (fileXioDevctl("pfs1:", NP_FILE_CTL_MMCE_CHUNK, &chunk, sizeof(chunk), NULL, 0) < 0)
+            return -1;
+    }
+    unsigned char digest[32];
+    np_boot_sha256(card_snapshot, sizeof(card_snapshot), digest);
+    return fileXioDevctl("pfs1:", NP_FILE_CTL_MMCE_FINISH, digest, sizeof(digest), NULL, 0);
+}
+#endif
+
 const char *np_file_bridge_start(const NpFileLaunchRequest *r) {
     const char *error=storage_contract(r);if(error)return error;
     if(!mounted[0] || !save_mounted[0])return "file-bridge-volume-unverified";
@@ -733,10 +933,27 @@ const char *np_file_bridge_start(const NpFileLaunchRequest *r) {
     char number[2]={(char)('0'+f->disc.device),0},save_number[2]={(char)('0'+f->saves.device),0},disc_id[33]="-",save_id[33]="-";
     if(np_file_volume_id_present(r->disc_volume))np_file_volume_id_text(r->disc_volume,disc_id);
     if(np_file_volume_id_present(r->save_volume))np_file_volume_id_text(r->save_volume,save_id);
-    const char *values[11]={mounted,f->disc_path,f->cards[0],f->cards[1],np_file_backend_driver(f->disc.backend),number,
-        save_mounted,np_file_backend_driver(f->saves.backend),save_number,disc_id,save_id};
-    for(unsigned i=0;i<11;++i){unsigned length=strlen(values[i])+1;if(length>sizeof(args)-n)return "file-bridge-arguments";memcpy(args+n,values[i],length);n+=length;}
+    const char *values[]={mounted,f->disc_path,f->cards[0],f->cards[1],np_file_backend_driver(f->disc.backend),number,
+        save_mounted,np_file_backend_driver(f->saves.backend),save_number,disc_id,save_id,
+#if NP_MMCE_READONLY
+        card0_source == CARD0_MMCE_WRITE ? "card0-mmce-write" :
+            card0_source == CARD0_PHYSICAL_WRITE ? "card0-physical-write" :
+            card0_source != CARD0_FILE ? "card0-readonly" : NULL,
+        card0_source == CARD0_MMCE_WRITE ? mmce_game_id : NULL,
+#endif
+    };
+    for(unsigned i=0;i<sizeof(values)/sizeof(*values) && values[i];++i){unsigned length=strlen(values[i])+1;if(length>sizeof(args)-n)return "file-bridge-arguments";memcpy(args+n,values[i],length);n+=length;}
     if(load("psxcore_filebridge",psxcore_filebridge_irx,size_psxcore_filebridge_irx,args,n))return "file-bridge-load";
+#if NP_MMCE_READONLY
+    if (card0_source != CARD0_FILE) {
+        np_startup_operation("Bind card snapshot to in-game slot 1");
+        if (publish_card_snapshot() < 0)
+            return "card-snapshot-bridge-transfer";
+        storage_trace("PSXCORE card snapshot bound guest-slot=1 read-only=%d\n",
+            !card0_writable());
+        np_startup_done();
+    }
+#endif
 #if NP_CD_SWAP
     if(disc_set_path[0]) {
         char path[NP_FILE_PATH_BYTES+8];unsigned char binding[32],extra;

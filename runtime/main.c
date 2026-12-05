@@ -1391,6 +1391,15 @@ int main(int argc,char **argv) {
     if(graphics)trace("PSXCORE diagnostic=graphics-uploads samples-max=16 boundary=completed-gather no-worker-wait=yes\n");
     if(repair)trace("PSXCORE compatibility=native-readback-descriptor restore-before-start=yes file=unmodified\n");
     fflush(stdout);
+#if NP_MMCE_READONLY
+    if (file_launch) {
+        error = np_file_capture_card(&file_request);
+        if (error) {
+            trace("PSXCORE rejected=%s\n", error);
+            goto rejected;
+        }
+    }
+#endif
     if(image) {
         np_startup_done();np_startup_begin(10,"Reset IOP using verified POPS image");
         if(file_launch){np_startup_operation("Close storage service before POPS reset");np_file_storage_exit();np_startup_done();}

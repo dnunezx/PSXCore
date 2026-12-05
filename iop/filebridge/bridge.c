@@ -9,6 +9,11 @@
 #include "native.h"
 #include "worker.h"
 #include "disc_tail.h"
+#if NP_MMCE_READONLY
+#include "psxcore_boot.h"
+#include "psxcore_mmce.h"
+#include "card_commit.h"
+#endif
 #if NP_CD_SWAP
 #include "psxcore_discset.h"
 static NpFileDiscSet disc_set,disc_candidate;
@@ -31,6 +36,91 @@ static int lock=-1;
 static unsigned writers,flushes,replacements;
 /* A failed save write/close cannot later become a successful replacement. */
 static int save_failed;
+#if NP_MMCE_READONLY
+/* The upper bit marks a snapshot descriptor. Keep the low write-capability
+ * bit clear and store the read position in the bridge. */
+#define SNAPSHOT_HANDLE ((uintptr_t)1 << (sizeof(uintptr_t) * CHAR_BIT - 1))
+static int snapshot_enabled, snapshot_ready;
+static const char *snapshot_save_source;
+static int snapshot_standard_card;
+static char card_pending[NP_CARD_SAVE_PATH_BYTES], card_last[NP_CARD_SAVE_PATH_BYTES];
+static unsigned snapshot_received;
+static unsigned char *snapshot;
+static struct {
+    unsigned position;
+    int open;
+} snapshot_handles[4];
+
+static int snapshot_path(unsigned unit, const char *name)
+{
+    return snapshot_enabled && unit == 1 && name && !strcmp(name, "/ps1emu/card0");
+}
+
+static int snapshot_backup(unsigned unit, const char *name)
+{
+    return snapshot_enabled && unit == 1 && name && !strcmp(name, "/ps1emu/card0.bak");
+}
+
+static int snapshot_handle(const iop_file_t *file)
+{
+    return ((uintptr_t)file->privdata & SNAPSHOT_HANDLE) != 0;
+}
+
+static unsigned snapshot_index(const iop_file_t *file)
+{
+    return (unsigned)(((uintptr_t)file->privdata & ~SNAPSHOT_HANDLE) >> 1);
+}
+
+static int snapshot_open(iop_file_t *file, int flags)
+{
+    if (!snapshot_ready)
+        return -EIO;
+    if (flags != FIO_O_RDONLY && flags != FIO_O_RDWR)
+        return -EROFS;
+    for (unsigned i = 0; i < sizeof(snapshot_handles) / sizeof(*snapshot_handles); ++i) {
+        if (!snapshot_handles[i].open) {
+            snapshot_handles[i].open = 1;
+            snapshot_handles[i].position = 0;
+            file->privdata = (void *)(SNAPSHOT_HANDLE | ((uintptr_t)i << 1));
+            return 0;
+        }
+    }
+    return -EMFILE;
+}
+
+static int snapshot_upload(unsigned command, const void *arg, unsigned size)
+{
+    if (!snapshot_enabled || snapshot_ready || !arg)
+        return -EINVAL;
+    if (command == NP_FILE_CTL_MMCE_FINISH) {
+        if (size != 32 || snapshot_received != NP_FILE_CARD_BYTES ||
+            !np_file_card_header_valid(snapshot, 128))
+            return -EINVAL;
+        unsigned char digest[32];
+        np_boot_sha256(snapshot, NP_FILE_CARD_BYTES, digest);
+        if (memcmp(digest, arg, sizeof(digest)))
+            return -EIO;
+        snapshot_ready = 1;
+        return 0;
+    }
+
+    const NpMmceSnapshotChunk *chunk = arg;
+    if (size != sizeof(*chunk) || snapshot_received > NP_FILE_CARD_BYTES - sizeof(chunk->data) ||
+        chunk->offset != snapshot_received)
+        return -EINVAL;
+    if (!snapshot) {
+        int state;
+        CpuSuspendIntr(&state);
+        snapshot = AllocSysMemory(ALLOC_FIRST, NP_FILE_CARD_BYTES, NULL);
+        CpuResumeIntr(state);
+        if (!snapshot)
+            return -ENOMEM;
+    }
+    memcpy(snapshot + snapshot_received, chunk->data, sizeof(chunk->data));
+    snapshot_received += sizeof(chunk->data);
+    return 0;
+}
+#endif
 typedef struct {
     struct block_device *drive;
     u64 sectors,offset;
@@ -129,8 +219,25 @@ static void disc_read_open(int fd) {
 }
 
 static int execute_bridge_open(iop_file_t *f,const char *name,int flags,int mode) {
-    char target[NP_FILE_PATH_BYTES+8];int e=path(f->unit,name,target);
-    if(e)return e;
+    char target[NP_FILE_PATH_BYTES+8];int e;
+#if NP_MMCE_READONLY
+    if (snapshot_path(f->unit, name)) {
+        int error = enter();
+        return error ? error : leave(snapshot_open(f, flags));
+    }
+    int card_backup = snapshot_backup(f->unit, name);
+    if (card_backup) {
+        if (!snapshot_save_source || !snapshot_ready ||
+            (flags != (FIO_O_WRONLY | FIO_O_CREAT | FIO_O_TRUNC) &&
+             flags != (FIO_O_RDWR | FIO_O_CREAT | FIO_O_TRUNC)))
+            return -EROFS;
+        strcpy(target, card_pending);
+    } else
+#endif
+    {
+        e=path(f->unit,name,target);
+        if(e)return e;
+    }
     int writing=(flags&FIO_O_RDWR)!=FIO_O_RDONLY;
     int canonical=f->unit==1 && (!strcmp(name,"/ps1emu/card0") || !strcmp(name,"/ps1emu/card1"));
     if(canonical && flags==FIO_O_RDWR) {
@@ -147,6 +254,15 @@ static int execute_bridge_open(iop_file_t *f,const char *name,int flags,int mode
     e=enter();if(e)return e;
     if(writing && save_failed)return leave(-EIO);
     if(writing && writers)return leave(-EBUSY);
+#if NP_MMCE_READONLY
+    if (card_backup) {
+        iox_stat_t st;
+        e = iomanX_getstat(target, &st);
+        if (!missing(e))
+            return leave(e < 0 ? e : -EEXIST);
+        flags |= FIO_O_EXCL;
+    }
+#endif
     int fd=iomanX_open(target,flags,mode);
     if(fd>=0) {
         if(fd>INT_MAX/2-1){iomanX_close(fd);return leave(-EOVERFLOW);}
@@ -171,6 +287,13 @@ static int execute_bridge_open(iop_file_t *f,const char *name,int flags,int mode
 static int execute_bridge_close(iop_file_t *f) {
     /* Close even if removed, so the underlying filesystem releases its handle. */
     if(lock<0 || WaitSema(lock)<0)return -EIO;
+#if NP_MMCE_READONLY
+    if (snapshot_handle(f)) {
+        snapshot_handles[snapshot_index(f)].open = 0;
+        f->privdata = NULL;
+        return leave(0);
+    }
+#endif
     int writing=writable_handle(f);
     DiscReadState *state=disc_read_state(backing_fd(f));
     int result=iomanX_close(backing_fd(f));
@@ -184,6 +307,16 @@ static int execute_bridge_close(iop_file_t *f) {
 static int execute_bridge_read(iop_file_t *f,void *p,int n) {
     if(n<0)return -EINVAL;
     int e=enter();if(e)return e;
+#if NP_MMCE_READONLY
+    if (snapshot_handle(f)) {
+        unsigned *position = &snapshot_handles[snapshot_index(f)].position;
+        unsigned available = NP_FILE_CARD_BYTES - *position;
+        unsigned count = (unsigned)n < available ? (unsigned)n : available;
+        memcpy(p, snapshot + *position, count);
+        *position += count;
+        return leave((int)count);
+    }
+#endif
     DiscReadState *state=f->unit==0?disc_read_state(backing_fd(f)):NULL;
     int result=state?np_disc_tail_read(&state->tail,backing_fd(f),p,n,iomanX_read):
         iomanX_read(backing_fd(f),p,n);
@@ -201,6 +334,16 @@ static int execute_bridge_write(iop_file_t *f,void *p,int n) {
 static s64 execute_bridge_seek64(iop_file_t *f,s64 offset,int whence) {
     if(whence<0 || whence>2)return -EINVAL;
     int e=enter();if(e)return e;
+#if NP_MMCE_READONLY
+    if (snapshot_handle(f)) {
+        unsigned *position = &snapshot_handles[snapshot_index(f)].position;
+        s64 base = whence == 0 ? 0 : whence == 1 ? *position : NP_FILE_CARD_BYTES;
+        if (offset < -base || offset > NP_FILE_CARD_BYTES - base)
+            return leave(-EINVAL);
+        *position = (unsigned)(base + offset);
+        return leave((int)*position);
+    }
+#endif
     DiscReadState *state=f->unit==0?disc_read_state(backing_fd(f)):NULL;
     s64 result;
     int64_t cached;
@@ -224,6 +367,22 @@ static s64 execute_bridge_seek64(iop_file_t *f,s64 offset,int whence) {
 static int execute_bridge_seek(iop_file_t *f,int offset,int whence){return (int)execute_bridge_seek64(f,offset,whence);}
 static int execute_bridge_stat(iop_file_t *f,const char *name,iox_stat_t *st) {
     if(!st)return -EINVAL;
+#if NP_MMCE_READONLY
+    if (snapshot_path(f->unit, name)) {
+        int error = enter();
+        if (error)
+            return error;
+        if (!snapshot_ready)
+            return leave(-EIO);
+        memset(st, 0, sizeof(*st));
+        st->mode = FIO_S_IFREG | FIO_S_IRUSR;
+        st->size = NP_FILE_CARD_BYTES;
+        return leave(0);
+    }
+    int card_backup = snapshot_backup(f->unit, name);
+    if (card_backup && !snapshot_save_source)
+        return -ENOENT;
+#endif
     char target[NP_FILE_PATH_BYTES+8];
     int directory=f->unit==1 && name && !strcmp(name,"/ps1emu");
     int e;
@@ -231,13 +390,24 @@ static int execute_bridge_stat(iop_file_t *f,const char *name,iox_stat_t *st) {
         /* Route through a validated card name, then stat its actual parent.
          * The bootstrap has already verified both selected cards.
          * No other directory alias or mkdir operation is admitted. */
+#if NP_MMCE_READONLY
+        e=path(1,snapshot_enabled?"/ps1emu/card1":"/ps1emu/card0",target);
+#else
         e=path(1,"/ps1emu/card0",target);
+#endif
         if(!e) {
             size_t n=strlen(target);
             while(n && target[n-1]!='/')--n;
             target[n-1]=0;
         }
-    } else e=path(f->unit,name,target);
+    }
+#if NP_MMCE_READONLY
+    else if (card_backup) {
+        strcpy(target, card_pending);
+        e = 0;
+    }
+#endif
+    else e=path(f->unit,name,target);
     if(e)return e;
     e=enter();if(e)return e;
     iox_stat_t result;memset(&result,0,sizeof(result));
@@ -256,8 +426,54 @@ static int execute_bridge_sync(iop_file_t *f,const char *name,int flags) {
     if(f->unit!=1 || !name || *name || flags)return -EINVAL;
     int e=enter();if(e)return e;return leave(flush());
 }
+#if NP_MMCE_READONLY
+static int replace_physical_card(void)
+{
+    int error = enter();
+    if (error)
+        return error;
+    if (writers)
+        return leave(-EBUSY);
+    if (save_failed || !snapshot_ready)
+        return leave(-EIO);
+
+    error = valid_card(card_last);
+    int has_last = !error;
+    if (has_last || missing(error))
+        error = valid_card(card_pending);
+    if (!error)
+        error = flush();
+    int changed = error ? error : np_commit_physical_card(card_pending, snapshot, snapshot_standard_card);
+    error = changed < 0 ? changed : 0;
+    if (!error && has_last)
+        error = iomanX_remove(card_last);
+    if (!error)
+        error = iomanX_rename(card_pending, card_last);
+    if (!error)
+        error = flush();
+    if (error) {
+        save_failed = 1;
+        printf("PSXCORE %s save failed result=%d recovery=%s or %s\n",
+            snapshot_save_source, error, card_pending, card_last);
+        return leave(error);
+    }
+
+    ++replacements;
+    printf("PSXCORE %s save verified changed-pages=%d recovery=%s\n",
+        snapshot_save_source, changed, card_last);
+    return leave(0);
+}
+#endif
 static int execute_bridge_rename(iop_file_t *f,const char *old,const char *newname) {
     char source[NP_FILE_PATH_BYTES+8],target[NP_FILE_PATH_BYTES+8],previous[NP_FILE_PATH_BYTES+16];
+#if NP_MMCE_READONLY
+    if (snapshot_path(f->unit, newname) || snapshot_backup(f->unit, old)) {
+        if (!snapshot_save_source || !snapshot_path(f->unit, newname) ||
+            !snapshot_backup(f->unit, old))
+            return -EROFS;
+        return replace_physical_card();
+    }
+#endif
     if(f->unit!=1 || !old || !newname ||
        !((!strcmp(old,"/ps1emu/card0.bak") && !strcmp(newname,"/ps1emu/card0")) ||
          (!strcmp(old,"/ps1emu/card1.bak") && !strcmp(newname,"/ps1emu/card1"))))return -EACCES;
@@ -283,6 +499,14 @@ static int execute_bridge_rename(iop_file_t *f,const char *old,const char *newna
     ++replacements;return leave(0);
 }
 static int execute_bridge_devctl(iop_file_t *f,const char *name,int cmd,void *arg,unsigned arglen,void *buffer,unsigned size) {
+#if NP_MMCE_READONLY
+    if ((unsigned)cmd == NP_FILE_CTL_MMCE_CHUNK || (unsigned)cmd == NP_FILE_CTL_MMCE_FINISH) {
+        if (f->unit != 1 || !name || *name || size)
+            return -EINVAL;
+        int error = enter();
+        return error ? error : leave(snapshot_upload((unsigned)cmd, arg, arglen));
+    }
+#endif
 #if NP_CD_SWAP
     if((unsigned)cmd==NP_FILE_CTL_DISC_SET) {
         /* fileXio's server may supply its scratch output pointer even when
@@ -431,7 +655,11 @@ static int bind_device(const char *expected_driver,unsigned expected_device) {
     int e=bind_path(target,expected_driver,expected_device,&bindings[0]);if(e)return e;
     if(!strcmp(root,save_root))bindings[1]=bindings[0];
     else {
+#if NP_MMCE_READONLY
+        e=path(1,snapshot_enabled?"/ps1emu/card1":"/ps1emu/card0",target);if(e)return e;
+#else
         e=path(1,"/ps1emu/card0",target);if(e)return e;
+#endif
         e=bind_path(target,expected_save_driver,expected_save_device,&bindings[1]);if(e)return e;
     }
     removed=0;save_failed=0;return 0;
@@ -476,7 +704,21 @@ static int root_valid(const char *selected) {
     return strlen(selected)==6 && !strncmp(selected,"mass",4) && selected[4]>='0' && selected[4]<='9' && selected[5]==':';
 }
 int _start(int argc,char **argv) {
-    /* Only the frontend-selected shared pair contract is supported. */
+#if NP_MMCE_READONLY
+    const char *game_id = NULL;
+    if (argc == 14 && argv[12] && !strcmp(argv[12], "card0-mmce-write") &&
+        np_mmce_game_id_valid(argv[13])) {
+        snapshot_enabled = 1;
+        snapshot_save_source = "MMCE";
+        game_id = argv[13];
+    } else if (argc == 13 && argv[12] && !strcmp(argv[12], "card0-physical-write")) {
+        snapshot_enabled = 1;
+        snapshot_save_source = "PS1 card";
+        snapshot_standard_card = 1;
+    } else if (argc == 13 && argv[12] && !strcmp(argv[12], "card0-readonly"))
+        snapshot_enabled = 1;
+    else
+#endif
     if(argc!=12)return MODULE_NO_RESIDENT_END;
     for(unsigned i=1;i<12;++i)if(!argv[i])return MODULE_NO_RESIDENT_END;
     if(!root_valid(argv[1]) || !root_valid(argv[7]) || strlen(argv[2])>=sizeof(disc) ||
@@ -494,6 +736,12 @@ int _start(int argc,char **argv) {
     if((strcmp(argv[8],"ata") && strcmp(argv[8],"usb")) ||
        (argv[9][0]!='0' && argv[9][0]!='1') || argv[9][1])return MODULE_NO_RESIDENT_END;
     memcpy(save_root,argv[7],7);strcpy(expected_save_driver,argv[8]);expected_save_device=(unsigned)(argv[9][0]-'0');
+#if NP_MMCE_READONLY
+    if (snapshot_save_source) {
+        np_card_save_path(card_pending, save_root, game_id, 1);
+        np_card_save_path(card_last, save_root, game_id, 0);
+    }
+#endif
     if(!strcmp(expected_save_driver,"ata") && expected_save_device)return MODULE_NO_RESIDENT_END;
     memset(disc_volume,0,16);memset(save_volume,0,16);memset(bindings,0,sizeof(bindings));
     if(strcmp(argv[10],"-") || strcmp(argv[11],"-")) {

@@ -59,6 +59,8 @@ NP_CD_SWAP ?= 1
 export NP_CD_SWAP
 NP_CD_RENDEZVOUS ?= 0
 export NP_CD_RENDEZVOUS
+NP_MMCE_READONLY ?= 0
+export NP_MMCE_READONLY
 
 .PHONY: all library runtime
 all: library runtime
@@ -70,6 +72,7 @@ runtime: | build
 	$(MAKE) -C iop/storage/iomanx
 	$(MAKE) -C iop/storage/nativeusb
 	$(MAKE) -C iop/powerbutton
+	$(if $(filter 1,$(NP_MMCE_READONLY)),$(MAKE) -C iop/cardread,)
 	printf '%s  %s\n' 5ea4818ba1cf5207f6d7cadb4c13b5afa88c37c260750c21155b079a8c18f369 '$(NP_BDMA_MODULE_DIR)/usbd.irx.usbexfat' | sha256sum -c -
 	printf '%s  %s\n' 70a369e47745e7f995fa771edbbfed086727b759fba915a7070c0fbcf061dd34 '$(NP_BDMA_MODULE_DIR)/usbhdfsd.irx.usbexfat' | sha256sum -c -
 	printf '%s  %s\n' 4e1d39365854747117a08f8a8d843937614590ea072cf2b70f6e4c2ebbf3c6ee '$(NP_BDMA_MODULE_DIR)/usbd.irx.ata' | sha256sum -c -
