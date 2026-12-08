@@ -553,7 +553,16 @@ static int execute_bridge_rename(iop_file_t *f,const char *old,const char *newna
     }
     ++replacements;return leave(0);
 }
+#if NP_IGR_DISPLAY_MENU
+#include "display_profile.h"
+#endif
 static int execute_bridge_devctl(iop_file_t *f,const char *name,int cmd,void *arg,unsigned arglen,void *buffer,unsigned size) {
+#if NP_IGR_DISPLAY_MENU
+    if((unsigned)cmd==NP_FILE_CTL_DISPLAY_LOAD || (unsigned)cmd==NP_FILE_CTL_DISPLAY_SAVE) {
+        if(f->unit!=1 || !name || *name)return -EINVAL;
+        return display_profile((unsigned)cmd,arg,arglen,buffer,size);
+    }
+#endif
 #if NP_MMCE_READONLY
     if ((unsigned)cmd == NP_FILE_CTL_MMCE_CHUNK || (unsigned)cmd == NP_FILE_CTL_MMCE_FINISH) {
         if (f->unit != 1 || !name || *name || size)

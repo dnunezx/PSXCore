@@ -123,6 +123,7 @@ EE_CFLAGS += -DNP_CD_OBSERVE=$(NP_CD_OBSERVE)
 EE_CFLAGS += -DNP_CD_RENDEZVOUS=$(NP_CD_RENDEZVOUS)
 EE_CFLAGS += -DNP_CD_SWAP=$(NP_CD_SWAP)
 EE_CFLAGS += -DNP_IGR_DISC_MENU=$(or $(NP_IGR_DISC_MENU),0)
+EE_CFLAGS += -DNP_IGR_DISPLAY_MENU=$(or $(NP_IGR_DISPLAY_MENU),0)
 cdswap.o cdreopen.o: EE_CFLAGS += -Os -G0 -fno-jump-tables -fno-builtin -fno-tree-loop-distribute-patterns
 cdswap.o: cdswap.c cdswap.h cdreopen.h cdswap_runtime.h
 cdreopen.o: cdreopen.c cdreopen.h ../../include/psxcore_cdtoc.h
@@ -152,7 +153,8 @@ psxcore_filebridge_irx.c: ../psxcore_filebridge.irx
 	$(PS2SDK)/bin/bin2c $< $@ psxcore_filebridge_irx
 psxcore_cardread_irx.c: ../psxcore_cardread.irx
 	$(PS2SDK)/bin/bin2c $< $@ psxcore_cardread_irx
-file_storage.o: ../../include/psxcore_mmce.h
+file_storage.o: ../../include/psxcore_mmce.h ../../include/psxcore_display.h
+main.o: ../../include/psxcore_display.h
 psxcore_nativegate_irx.c: ../psxcore_nativegate.irx
 	$(PS2SDK)/bin/bin2c $< $@ psxcore_nativegate_irx
 psxcore_powerbutton_irx.c: ../psxcore_powerbutton.irx

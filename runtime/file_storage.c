@@ -945,6 +945,18 @@ static int publish_card_snapshot(void)
 }
 #endif
 
+#if NP_IGR_DISPLAY_MENU
+int np_file_load_display(NpDisplaySettings *settings) {
+    NpDisplaySettings loaded={0};
+    int state=fileXioDevctl(NP_DISPLAY_PROFILE_DEVICE,NP_FILE_CTL_DISPLAY_LOAD,NULL,0,
+        &loaded,sizeof(loaded));
+    if((state!=NP_DISPLAY_READY && state!=NP_DISPLAY_RESTORED) ||
+       !np_display_settings_valid(&loaded))return NP_DISPLAY_UNAVAILABLE;
+    *settings=loaded;
+    return state;
+}
+#endif
+
 const char *np_file_bridge_start(const NpFileLaunchRequest *r) {
     const char *error=storage_contract(r);if(error)return error;
     if(!mounted[0] || !save_mounted[0])return "file-bridge-volume-unverified";
