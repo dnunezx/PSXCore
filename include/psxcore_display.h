@@ -12,6 +12,7 @@
 
 /* Display load returns either a ready empty profile or restored settings. */
 enum { NP_DISPLAY_UNAVAILABLE, NP_DISPLAY_READY, NP_DISPLAY_RESTORED };
+enum { NP_SCANLINES_OFF, NP_SCANLINES_LIGHT, NP_SCANLINES_MEDIUM, NP_SCANLINES_STRONG };
 
 typedef struct {
     int32_t x,y;
@@ -23,7 +24,7 @@ _Static_assert(sizeof(NpDisplaySettings)==20,"display settings ABI");
 static inline int np_display_settings_valid(const NpDisplaySettings *settings) {
     return settings->x>=-NP_DISPLAY_X_LIMIT && settings->x<=NP_DISPLAY_X_LIMIT &&
         settings->y>=-NP_DISPLAY_Y_LIMIT && settings->y<=NP_DISPLAY_Y_LIMIT &&
-        settings->smoothing<=1 && settings->scanlines<=1 &&
+        settings->smoothing<=1 && settings->scanlines<=NP_SCANLINES_STRONG &&
         settings->width>=-NP_DISPLAY_WIDTH_LIMIT && settings->width<=NP_DISPLAY_WIDTH_LIMIT;
 }
 

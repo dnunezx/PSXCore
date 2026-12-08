@@ -23,8 +23,7 @@ enum {
     /* The installer reserves four 64 KiB texture slots at TBP 0x3c00. */
     SCANLINE_PAGE=0x1e0,
     SCANLINE_WIDTH=192,
-    SCANLINE_HEIGHT=304,
-    SCANLINE_ALPHA=36
+    SCANLINE_HEIGHT=304
 };
 _Static_assert(SCANLINE_PAGE*8192+
     (SCANLINE_WIDTH/64)*((SCANLINE_HEIGHT+31)/32)*8192<=4*1024*1024,
@@ -35,7 +34,7 @@ unsigned np_display_profile_state;
 unsigned np_display_upload_pending;
 /* Read by the native framebuffer hook even when a mode suspends the mask. */
 unsigned np_display_mask_requested;
-static unsigned mask_ready,mask_active,mode_seen,smoothing_applied;
+static unsigned mask_preset,mask_active,mode_seen,smoothing_applied;
 static uint64_t last_pmode;
 
 #ifdef NP_DISPLAY_TEST
@@ -193,8 +192,8 @@ static void publish(uint64_t framebuffer) {
     np_display_write_long(GS_DISPFB2,framebuffer);
     np_display_write_long(GS_DISPLAY2,display);
     if(mask_active) {
-        /* Circuit 1 supplies black at 28% opacity on alternating rows,
-         * or zero alpha. Circuit 2 reads the untouched game image. */
+        /* Circuit 1 supplies the selected opacity of black on alternating
+         * rows. Circuit 2 reads the untouched game image. */
         np_display_write_long(GS_DISPFB1,SCANLINE_PAGE | ((SCANLINE_WIDTH/64)<<9));
         np_display_write_long(GS_DISPLAY1,(display&~(UINT64_C(15)<<23)) | (UINT64_C(15)<<23));
         pmode=(pmode&~UINT64_C(0xe3))|0x43;
@@ -217,8 +216,9 @@ static void texture_filter(void) {
 
 void np_display_apply(void) {
     if(smoothing_applied!=np_display_settings.smoothing)texture_filter();
-    np_display_mask_requested=mask_ready && np_display_settings.scanlines;
-    np_display_upload_pending=!mask_ready && np_display_settings.scanlines;
+    unsigned preset=np_display_settings.scanlines;
+    np_display_mask_requested=preset && preset==mask_preset;
+    np_display_upload_pending=preset && preset!=mask_preset;
     if(mode_seen)publish(np_display_read_long(NATIVE_BUFFER));
 }
 
@@ -249,13 +249,20 @@ static void mask_transfer(unsigned x,unsigned y,unsigned width,unsigned height,u
 }
 
 void np_display_prepare_scanlines(void) {
-    if(!np_display_settings.scanlines || mask_ready ||
+    /* GS alpha uses 128 as opaque. Each seed contains two pixels. */
+    static const uint64_t opacity[]={
+        0,
+        (UINT64_C(15)<<56) | (UINT64_C(15)<<24),
+        (UINT64_C(36)<<56) | (UINT64_C(36)<<24),
+        (UINT64_C(58)<<56) | (UINT64_C(58)<<24)
+    };
+    unsigned preset=np_display_settings.scanlines;
+    if(!preset || preset>NP_SCANLINES_STRONG || preset==mask_preset ||
        !np_display_scanlines_available() || !np_display_upload_ready())return;
 
-    /* Replicate two uploaded rows with non-overlapping GS local copies. */
+    /* Rebuild the same plane on a preset change using non-overlapping copies. */
     mask_transfer(0,0,8,2,0);
-    uint64_t alpha=(uint64_t)SCANLINE_ALPHA<<24 | (uint64_t)SCANLINE_ALPHA<<56;
-    np_display_upload_seed(alpha);
+    np_display_upload_seed(opacity[preset]);
     for(unsigned x=8;x<SCANLINE_WIDTH;x*=2) {
         unsigned copy=SCANLINE_WIDTH-x;
         mask_transfer(x,0,copy<x?copy:x,2,2);
@@ -265,7 +272,7 @@ void np_display_prepare_scanlines(void) {
         mask_transfer(0,y,SCANLINE_WIDTH,copy<y?copy:y,2);
     }
     np_display_upload_finish();
-    mask_ready=1;
+    mask_preset=preset;
     np_display_upload_pending=0;
     np_display_mask_requested=1;
     publish(np_display_read_long(NATIVE_BUFFER));

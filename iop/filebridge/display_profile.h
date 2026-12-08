@@ -8,7 +8,8 @@
 #define DISPLAY_PATH_BYTES (sizeof(save_root)+sizeof("/POPS/DISPLAY-")+66)
 
 #define DISPLAY_RECORD_V1 UINT32_C(0x3144504e)
-#define DISPLAY_RECORD_MAGIC UINT32_C(0x3244504e)
+#define DISPLAY_RECORD_V2 UINT32_C(0x3244504e)
+#define DISPLAY_RECORD_MAGIC UINT32_C(0x3344504e)
 typedef struct {
     uint32_t magic,generation;
     NpDisplaySettings settings;
@@ -16,9 +17,9 @@ typedef struct {
 } DisplayRecord;
 enum {
     DISPLAY_V1_PAYLOAD=offsetof(DisplayRecord,settings.width),
-    DISPLAY_V2_PAYLOAD=offsetof(DisplayRecord,checksum)
+    DISPLAY_PAYLOAD=offsetof(DisplayRecord,checksum)
 };
-_Static_assert(DISPLAY_V1_PAYLOAD==24 && DISPLAY_V2_PAYLOAD==28,"display profile layout");
+_Static_assert(DISPLAY_V1_PAYLOAD==24 && DISPLAY_PAYLOAD==28,"display profile layout");
 
 static void display_profile_path(char path[DISPLAY_PATH_BYTES]) {
     const char *paths[4]={disc};
@@ -79,7 +80,7 @@ static int read_display_record(const char *path,DisplayRecord *record) {
     if(!FIO_S_ISREG(st.mode))return -EINVAL;
     unsigned char checksum[32];
     if(st.hisize || (st.size!=DISPLAY_V1_PAYLOAD+sizeof(checksum) &&
-        st.size!=DISPLAY_V2_PAYLOAD+sizeof(checksum)))return 0;
+        st.size!=DISPLAY_PAYLOAD+sizeof(checksum)))return 0;
 
     int fd=iomanX_open(path,FIO_O_RDONLY,0);
     if(fd<0)return fd;
@@ -92,10 +93,22 @@ static int read_display_record(const char *path,DisplayRecord *record) {
     np_boot_sha256(record,payload,checksum);
     if(memcmp(stored,checksum,sizeof(checksum)))return 0;
 
-    if(payload==DISPLAY_V1_PAYLOAD && record->magic==DISPLAY_RECORD_V1)
+    switch(record->magic) {
+    case DISPLAY_RECORD_V1:
+        if(payload!=DISPLAY_V1_PAYLOAD)return 0;
         record->settings.width=0;
-    else if(payload!=DISPLAY_V2_PAYLOAD || record->magic!=DISPLAY_RECORD_MAGIC)
+        break;
+    case DISPLAY_RECORD_V2:
+    case DISPLAY_RECORD_MAGIC:
+        if(payload!=DISPLAY_PAYLOAD)return 0;
+        break;
+    default:
         return 0;
+    }
+    if(record->magic!=DISPLAY_RECORD_MAGIC) {
+        if(record->settings.scanlines>1)return 0;
+        if(record->settings.scanlines)record->settings.scanlines=NP_SCANLINES_MEDIUM;
+    }
     return np_display_settings_valid(&record->settings);
 }
 
@@ -136,7 +149,7 @@ static int display_profile(unsigned command,const void *arg,unsigned arglen,void
     *slot=found && !newest?'1':'0';
     DisplayRecord next={.magic=DISPLAY_RECORD_MAGIC,.generation=found?current[newest].generation+1:1,
         .settings=*(const NpDisplaySettings *)arg};
-    np_boot_sha256(&next,DISPLAY_V2_PAYLOAD,next.checksum);
+    np_boot_sha256(&next,DISPLAY_PAYLOAD,next.checksum);
     int fd=iomanX_open(path,FIO_O_WRONLY|FIO_O_CREAT|FIO_O_TRUNC,0666);
     if(fd<0)return leave(fd);
     int wrote=iomanX_write(fd,&next,sizeof(next));

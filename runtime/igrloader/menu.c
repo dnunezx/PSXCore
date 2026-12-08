@@ -98,11 +98,18 @@ static void display_input(volatile uint32_t *menu,unsigned choice,uint32_t butto
             if(!delta && !(buttons&CONFIRM))return;
             np_display_settings.smoothing=delta?delta>0:!np_display_settings.smoothing;
             break;
-        case DISPLAY_SCANLINES:
-            if(!delta && !(buttons&CONFIRM))return;
-            if(!np_display_scanlines_available() && !np_display_settings.scanlines)return;
-            np_display_settings.scanlines=delta?delta>0:!np_display_settings.scanlines;
+        case DISPLAY_SCANLINES: {
+            int preset=(int)np_display_settings.scanlines;
+            if(delta) {
+                preset+=delta;
+                if(preset<NP_SCANLINES_OFF || preset>NP_SCANLINES_STRONG)return;
+            }else{
+                if(!(buttons&CONFIRM))return;
+                preset=preset?NP_SCANLINES_OFF:NP_SCANLINES_MEDIUM;
+            }
+            np_display_settings.scanlines=(uint32_t)preset;
             break;
+        }
         case DISPLAY_RESET:
             if(!(buttons&CONFIRM))return;
             np_display_settings=(NpDisplaySettings){0};
@@ -284,11 +291,18 @@ static void draw_display(unsigned choice) {
     draw_row(first+2*spacing,row_height,&np_menu_horizontal_width,width_label,choice==DISPLAY_WIDTH);
     draw_row(first+3*spacing,row_height,&np_menu_smoothing,
         np_display_settings.smoothing?&np_menu_on:&np_menu_off,choice==DISPLAY_SMOOTHING);
-    const NpMenuLabel *scanlines=unavailable;
-    if(np_display_scanlines_available())
-        scanlines=np_display_scanlines_active()?&np_menu_on:
-            np_display_settings.scanlines?&np_menu_waiting:&np_menu_off;
-    draw_row(first+4*spacing,row_height,&np_menu_scanlines,scanlines,choice==DISPLAY_SCANLINES);
+    static const NpMenuLabel *const scanline_labels[]={
+        &np_menu_off,&np_menu_scanlines_light,&np_menu_scanlines_medium,&np_menu_scanlines_strong
+    };
+    unsigned preset=np_display_settings.scanlines;
+    const NpMenuLabel *scanlines=scanline_labels[preset];
+    int scanline_y=first+4*spacing;
+    uint32_t background=draw_row(scanline_y,row_height,&np_menu_scanlines,scanlines,choice==DISPLAY_SCANLINES);
+    if(preset && !np_display_scanlines_active()) {
+        const NpMenuLabel *status=np_display_scanlines_available()?&np_menu_waiting:unavailable;
+        label(506-(int)scanlines->width-(int)status->width,scanline_y+(row_height-(int)status->height)/2,
+            MUTED,background,status);
+    }
     draw_row(first+5*spacing,row_height,&np_menu_reset_display,NULL,choice==DISPLAY_RESET);
     if(np_display_profile_state) {
         const NpMenuLabel *status=display_save_result>0?&np_menu_display_saved:
