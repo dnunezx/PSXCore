@@ -1302,7 +1302,12 @@ int main(int argc,char **argv) {
 #if NP_IGR_RETURN
     if(native) {
         if(!size_np_igr_loader_blob || size_np_igr_loader_blob>NP_IGR_LOADER_END-NP_IGR_LOADER_ENTRY ||
-           NP_IGR_LOADER_STATUS<NP_IGR_LOADER_ENTRY || NP_IGR_LOADER_STATUS+24>NP_IGR_LOADER_END) {
+           NP_IGR_LOADER_STATUS<NP_IGR_LOADER_ENTRY || NP_IGR_LOADER_STATUS+24>NP_IGR_LOADER_END
+#if NP_IGR_DISC_MENU
+           || NP_IGR_MENU_DISCS<NP_IGR_LOADER_ENTRY || NP_IGR_MENU_DISCS%_Alignof(NpCdSwapMenuBindings)
+           || NP_IGR_MENU_DISCS+sizeof(NpCdSwapMenuBindings)>NP_IGR_LOADER_END
+#endif
+           ) {
             error="igr-return-loader-layout";goto rejected;
         }
         error=np_runtime_igr_return_plan((void *)NP_BOOT_STAGE,3166988,&elf,
@@ -1311,8 +1316,12 @@ int main(int argc,char **argv) {
             trace("PSXCORE rejected=%s\n", error);
             goto rejected;
         }
+        uintptr_t menu_input=0;
+#if NP_IGR_DISC_MENU
+        if(np_file_disc_set_selected())menu_input=NP_IGR_MENU_INPUT;
+#endif
         error=np_runtime_igr_menu_plan((void *)NP_BOOT_STAGE,3166988,&elf,
-            NP_IGR_MENU_DRAW,NP_IGR_LOADER_END,&patch_set);
+            NP_IGR_MENU_DRAW,menu_input,NP_IGR_LOADER_END,&patch_set);
         if(error) {
             trace("PSXCORE rejected=%s\n", error);
             goto rejected;
@@ -1456,6 +1465,13 @@ int main(int argc,char **argv) {
         memcpy((void *)NP_IGR_LOADER_ENTRY,np_igr_loader_blob,size_np_igr_loader_blob);
         memset((void *)(NP_IGR_LOADER_ENTRY+size_np_igr_loader_blob),0,
             NP_IGR_LOADER_END-NP_IGR_LOADER_ENTRY-size_np_igr_loader_blob);
+#if NP_IGR_DISC_MENU
+        if(np_file_disc_set_selected()) {
+            NpCdSwapMenuBindings *discs=(void *)NP_IGR_MENU_DISCS;
+            discs->read=np_cd_swap_menu_read;
+            discs->request=np_cd_swap_menu_request;
+        }
+#endif
     }
 #endif
     trace("PSXCORE runtime=transfer entry=00200008 argc=1 source=external-file-unmodified\n");

@@ -4,14 +4,19 @@
 #include "psxcore_patch.h"
 #include <string.h>
 static const char *np_runtime_igr_menu_plan(const void *image,size_t bytes,
-    const NpElf *elf,uintptr_t draw,uintptr_t loader_end,NpPatchSet *set) {
-    const uint32_t addresses[3]={0x226768,0x2264f4,0x22651c};
-    const uint32_t expected[3][2]={{0x27bdffc0,0x0000202d},{0x30620020,0},{0x30620040,0}};
-    const unsigned lengths[3]={8,4,4};
+    const NpElf *elf,uintptr_t draw,uintptr_t input,uintptr_t loader_end,NpPatchSet *set) {
+    const uint32_t addresses[]={0x226768,0x2264f4,0x22651c,0x2264c0};
+    const uint32_t expected[][2]={
+        {0x27bdffc0,0x0000202d},{0x30620020,0},{0x30620040,0},{0x2604a980,0x8c830000}
+    };
+    const unsigned lengths[]={8,4,4,8};
+    unsigned count=input?4:3;
+    if(input && (input<0x84000 || input>=loader_end || input==draw || (input&3)))
+        return "igr-menu-disc-input-layout";
     if(!image || !elf || !set || !elf->count || elf->count>8 ||
-       set->count>NP_PATCH_LIMIT-3)return "igr-menu-input";
+       set->count>NP_PATCH_LIMIT-count)return "igr-menu-input";
     if(draw<0x84000 || draw>=loader_end || loader_end>0xe0000 || (draw&3))return "igr-menu-layout";
-    for(unsigned i=0;i<3;++i) {
+    for(unsigned i=0;i<count;++i) {
         unsigned hits=0;
         for(unsigned j=0;j<elf->count;++j) {
             const NpSegment *s=&elf->segments[j];
@@ -30,8 +35,11 @@ static const char *np_runtime_igr_menu_plan(const void *image,size_t bytes,
         }
     }
     NpPatchSet candidate=*set;
-    const uint32_t replacement[3][2]={{0x08000000u|((uint32_t)draw>>2),0},{0x30620040,0},{0x30620020,0}};
-    for(unsigned i=0;i<3;++i) {
+    const uint32_t replacement[][2]={
+        {0x08000000u|((uint32_t)draw>>2),0},{0x30620040,0},{0x30620020,0},
+        {0x08000000u|((uint32_t)input>>2),0}
+    };
+    for(unsigned i=0;i<count;++i) {
         const char *error=np_patch_add(&candidate,addresses[i],expected[i],replacement[i],lengths[i]);
         if(error)return error;
     }

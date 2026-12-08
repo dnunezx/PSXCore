@@ -122,6 +122,7 @@ EE_CFLAGS += -DNP_IGR_RETURN=$(NP_IGR_RETURN)
 EE_CFLAGS += -DNP_CD_OBSERVE=$(NP_CD_OBSERVE)
 EE_CFLAGS += -DNP_CD_RENDEZVOUS=$(NP_CD_RENDEZVOUS)
 EE_CFLAGS += -DNP_CD_SWAP=$(NP_CD_SWAP)
+EE_CFLAGS += -DNP_IGR_DISC_MENU=$(or $(NP_IGR_DISC_MENU),0)
 cdswap.o cdreopen.o: EE_CFLAGS += -Os -G0 -fno-jump-tables -fno-builtin -fno-tree-loop-distribute-patterns
 cdswap.o: cdswap.c cdswap.h cdreopen.h cdswap_runtime.h
 cdreopen.o: cdreopen.c cdreopen.h ../../include/psxcore_cdtoc.h
