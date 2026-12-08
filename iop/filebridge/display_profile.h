@@ -9,7 +9,8 @@
 
 #define DISPLAY_RECORD_V1 UINT32_C(0x3144504e)
 #define DISPLAY_RECORD_V2 UINT32_C(0x3244504e)
-#define DISPLAY_RECORD_MAGIC UINT32_C(0x3344504e)
+#define DISPLAY_RECORD_V3 UINT32_C(0x3344504e)
+#define DISPLAY_RECORD_BEAM UINT32_C(0x3444504e)
 typedef struct {
     uint32_t magic,generation;
     NpDisplaySettings settings;
@@ -99,16 +100,18 @@ static int read_display_record(const char *path,DisplayRecord *record) {
         record->settings.width=0;
         break;
     case DISPLAY_RECORD_V2:
-    case DISPLAY_RECORD_MAGIC:
+    case DISPLAY_RECORD_V3:
+    case DISPLAY_RECORD_BEAM:
         if(payload!=DISPLAY_PAYLOAD)return 0;
         break;
     default:
         return 0;
     }
-    if(record->magic!=DISPLAY_RECORD_MAGIC) {
+    if(record->magic==DISPLAY_RECORD_V1 || record->magic==DISPLAY_RECORD_V2) {
         if(record->settings.scanlines>1)return 0;
         if(record->settings.scanlines)record->settings.scanlines=NP_SCANLINES_MEDIUM;
     }
+    if(record->magic==DISPLAY_RECORD_V3 && record->settings.scanlines>NP_SCANLINES_STRONG)return 0;
     return np_display_settings_valid(&record->settings);
 }
 
@@ -147,8 +150,10 @@ static int display_profile(unsigned command,const void *arg,unsigned arglen,void
     if(found && !memcmp(arg,&current[newest].settings,sizeof(NpDisplaySettings)))return leave(0);
 
     *slot=found && !newest?'1':'0';
-    DisplayRecord next={.magic=DISPLAY_RECORD_MAGIC,.generation=found?current[newest].generation+1:1,
-        .settings=*(const NpDisplaySettings *)arg};
+    const NpDisplaySettings *settings=arg;
+    uint32_t magic=settings->scanlines==NP_SCANLINES_BEAM?DISPLAY_RECORD_BEAM:DISPLAY_RECORD_V3;
+    DisplayRecord next={.magic=magic,.generation=found?current[newest].generation+1:1,
+        .settings=*settings};
     np_boot_sha256(&next,DISPLAY_PAYLOAD,next.checksum);
     int fd=iomanX_open(path,FIO_O_WRONLY|FIO_O_CREAT|FIO_O_TRUNC,0666);
     if(fd<0)return leave(fd);

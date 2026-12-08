@@ -1485,7 +1485,8 @@ int main(int argc,char **argv) {
         if(file_launch && !np_file_probe_only) {
             NpDisplaySettings *settings=(void *)NP_DISPLAY_SETTINGS;
             *(unsigned *)NP_DISPLAY_PROFILE_STATE=np_file_load_display(settings);
-            *(unsigned *)NP_DISPLAY_UPLOAD_PENDING=settings->scanlines;
+            *(unsigned *)NP_DISPLAY_UPLOAD_PENDING=
+                settings->scanlines && settings->scanlines<=NP_SCANLINES_STRONG;
         }
 #endif
 #if NP_IGR_DISC_MENU

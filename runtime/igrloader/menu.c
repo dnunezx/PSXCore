@@ -102,7 +102,7 @@ static void display_input(volatile uint32_t *menu,unsigned choice,uint32_t butto
             int preset=(int)np_display_settings.scanlines;
             if(delta) {
                 preset+=delta;
-                if(preset<NP_SCANLINES_OFF || preset>NP_SCANLINES_STRONG)return;
+                if(preset<NP_SCANLINES_OFF || preset>NP_SCANLINES_BEAM)return;
             }else{
                 if(!(buttons&CONFIRM))return;
                 preset=preset?NP_SCANLINES_OFF:NP_SCANLINES_MEDIUM;
@@ -292,7 +292,8 @@ static void draw_display(unsigned choice) {
     draw_row(first+3*spacing,row_height,&np_menu_smoothing,
         np_display_settings.smoothing?&np_menu_on:&np_menu_off,choice==DISPLAY_SMOOTHING);
     static const NpMenuLabel *const scanline_labels[]={
-        &np_menu_off,&np_menu_scanlines_light,&np_menu_scanlines_medium,&np_menu_scanlines_strong
+        &np_menu_off,&np_menu_scanlines_light,&np_menu_scanlines_medium,&np_menu_scanlines_strong,
+        &np_menu_scanlines_beam
     };
     unsigned preset=np_display_settings.scanlines;
     const NpMenuLabel *scanlines=scanline_labels[preset];

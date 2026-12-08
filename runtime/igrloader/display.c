@@ -1,5 +1,5 @@
-/* Output position, native texture filtering and an independent GS scanline
- * plane for the pinned POPS runtime. */
+/* Output position, native texture filtering and GS scanout effects for
+ * the pinned POPS runtime. */
 #include "display.h"
 #include <stddef.h>
 
@@ -23,7 +23,8 @@ enum {
     /* The installer reserves four 64 KiB texture slots at TBP 0x3c00. */
     SCANLINE_PAGE=0x1e0,
     SCANLINE_WIDTH=192,
-    SCANLINE_HEIGHT=304
+    SCANLINE_HEIGHT=304,
+    BEAM_ALPHA=32
 };
 _Static_assert(SCANLINE_PAGE*8192+
     (SCANLINE_WIDTH/64)*((SCANLINE_HEIGHT+31)/32)*8192<=4*1024*1024,
@@ -32,9 +33,9 @@ _Static_assert(SCANLINE_PAGE*8192+
 NpDisplaySettings np_display_settings;
 unsigned np_display_profile_state;
 unsigned np_display_upload_pending;
-/* Read by the native framebuffer hook even when a mode suspends the mask. */
-unsigned np_display_mask_requested;
-static unsigned mask_preset,mask_active,mode_seen,smoothing_applied;
+/* Read by the native framebuffer hook even while a mode suspends blending. */
+unsigned np_display_blend_requested;
+static unsigned mask_preset,blend_active,mode_seen,smoothing_applied;
 static uint64_t last_pmode;
 
 #ifdef NP_DISPLAY_TEST
@@ -164,34 +165,47 @@ static uint64_t positioned(uint64_t display) {
         clamp_position(x,0xfff) | (uint64_t)clamp_position(y,0x7ff)<<12;
 }
 
-static int can_overlay(uint64_t display,uint64_t buffer) {
-    /* The fixed mask is used only over unbuffered progressive 16-bit
-     * NTSC/PAL with the native game framebuffer in the first MiB. */
+static int can_blend(uint64_t display,uint64_t buffer,unsigned preset) {
+    /* Both effects use direct progressive 16-bit NTSC/PAL scanout while
+     * the native game framebuffer is in the first MiB. */
     unsigned format=(unsigned)((buffer>>15)&31);
     unsigned height=(unsigned)((display>>44)&2047)+1;
+    if(!np_display_position_available() || (np_display_read_word(NATIVE_SMODE2)&1) ||
+       (display>>27&3) || height>SCANLINE_HEIGHT || (buffer&511) ||
+       (format!=2 && format!=10) || (buffer>>9&63)!=16 || (last_pmode&3)!=1)return 0;
+
+    if(preset==NP_SCANLINES_BEAM)
+        return height>1 && ((display>>12)&2047)<2047;
+
     unsigned width=(unsigned)((display>>32)&4095)+1;
-    return np_display_position_available() && !(np_display_read_word(NATIVE_SMODE2)&1) &&
-        (display>>27&3)==0 && height<=SCANLINE_HEIGHT && width<=16*SCANLINE_WIDTH &&
-        (buffer&511)==0 && (format==2 || format==10) &&
-        (buffer>>9&63)==16 && (last_pmode&3)==1;
+    return width<=16*SCANLINE_WIDTH;
 }
 
 int np_display_scanlines_available(void) {
-    return mode_seen && can_overlay(scaled_width(np_display_read_long(NATIVE_DISPLAY),
-        np_display_settings.width),np_display_read_long(NATIVE_BUFFER));
+    return mode_seen && can_blend(positioned(np_display_read_long(NATIVE_DISPLAY)),
+        np_display_read_long(NATIVE_BUFFER),np_display_settings.scanlines);
 }
 
 int np_display_scanlines_active(void) {
-    return mask_active!=0;
+    return blend_active!=0;
 }
 
 static void publish(uint64_t framebuffer) {
     uint64_t display=positioned(np_display_read_long(NATIVE_DISPLAY));
     uint64_t pmode=last_pmode;
-    mask_active=np_display_mask_requested && can_overlay(display,framebuffer);
+    unsigned preset=np_display_settings.scanlines;
+    blend_active=np_display_blend_requested && can_blend(display,framebuffer,preset);
     np_display_write_long(GS_DISPFB2,framebuffer);
     np_display_write_long(GS_DISPLAY2,display);
-    if(mask_active) {
+    if(blend_active && preset==NP_SCANLINES_BEAM) {
+        /* Blend a small amount of the preceding source row during scanout.
+         * Move circuit 1 down a line and shorten its window to keep the
+         * original end line. Both circuits read the same framebuffer. */
+        uint64_t beam_display=display+(UINT64_C(1)<<12)-(UINT64_C(1)<<44);
+        np_display_write_long(GS_DISPFB1,framebuffer);
+        np_display_write_long(GS_DISPLAY1,beam_display);
+        pmode=(pmode&~UINT64_C(0xffe3)) | 0x63 | (BEAM_ALPHA<<8);
+    }else if(blend_active) {
         /* Circuit 1 supplies the selected opacity of black on alternating
          * rows. Circuit 2 reads the untouched game image. */
         np_display_write_long(GS_DISPFB1,SCANLINE_PAGE | ((SCANLINE_WIDTH/64)<<9));
@@ -217,20 +231,21 @@ static void texture_filter(void) {
 void np_display_apply(void) {
     if(smoothing_applied!=np_display_settings.smoothing)texture_filter();
     unsigned preset=np_display_settings.scanlines;
-    np_display_mask_requested=preset && preset==mask_preset;
-    np_display_upload_pending=preset && preset!=mask_preset;
+    np_display_blend_requested=preset==NP_SCANLINES_BEAM || (preset && preset==mask_preset);
+    np_display_upload_pending=preset && preset<=NP_SCANLINES_STRONG && preset!=mask_preset;
     if(mode_seen)publish(np_display_read_long(NATIVE_BUFFER));
 }
 
 void np_display_publish_mode(uint64_t pmode) {
     last_pmode=pmode;
     mode_seen=1;
+    if(np_display_settings.scanlines==NP_SCANLINES_BEAM)np_display_blend_requested=1;
     if(np_display_settings.smoothing || np_display_profile_state==NP_DISPLAY_RESTORED) {
         if((np_display_read_word(NATIVE_TEXTURE_OPTIONS)&1)!=np_display_settings.smoothing)texture_filter();
         else smoothing_applied=np_display_settings.smoothing;
     }
     if(np_display_settings.x || np_display_settings.y || np_display_settings.width ||
-       np_display_mask_requested || mask_active)
+       np_display_blend_requested || blend_active)
         publish(np_display_read_long(NATIVE_BUFFER));
     else
         np_display_write_long(GS_PMODE,pmode);
@@ -274,6 +289,6 @@ void np_display_prepare_scanlines(void) {
     np_display_upload_finish();
     mask_preset=preset;
     np_display_upload_pending=0;
-    np_display_mask_requested=1;
+    np_display_blend_requested=1;
     publish(np_display_read_long(NATIVE_BUFFER));
 }

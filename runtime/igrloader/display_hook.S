@@ -62,22 +62,22 @@
 
     .globl np_display_buffer_hook
 np_display_buffer_hook:
-    /* The masked plane needs special handling only while it is on screen.
-     * Replay the two stock writes directly for the ordinary buffer updates. */
+    /* Scanout blending needs special handling only when requested.
+     * Replay the two stock writes directly for ordinary buffer updates. */
     addiu $sp,$sp,-16
     sq $a1,0($sp)
-    lui $a1,%hi(np_display_mask_requested)
-    lw $a1,%lo(np_display_mask_requested)($a1)
-    bnez $a1,np_display_mask_buffer_tail
+    lui $a1,%hi(np_display_blend_requested)
+    lw $a1,%lo(np_display_blend_requested)($a1)
+    bnez $a1,np_display_blend_buffer_tail
     lq $a1,0($sp)
     addiu $sp,$sp,16
     sd $v0,0($a2)
     jr $ra
     sd $v0,0($a3)
-np_display_mask_buffer_tail:
+np_display_blend_buffer_tail:
     addiu $sp,$sp,16
 
-    NP_DISPLAY_HOOK np_display_mask_buffer,np_display_publish_buffer
+    NP_DISPLAY_HOOK np_display_blend_buffer,np_display_publish_buffer
 
     .globl np_display_prepare_hook
 np_display_prepare_hook:
