@@ -534,7 +534,11 @@ static const char *prepare_swap(const NpFileDiscSet *set) {
         memcpy(np_cd_swap_tocs[slot],header,1024);np_cd_swap.sectors[slot]=entry->sectors;
     }
     np_cd_swap.magic=NP_CD_SWAP_MAGIC;np_cd_swap.version=1;np_cd_swap.bytes=sizeof(np_cd_swap);
-    np_cd_swap.count=set->count;np_cd_swap.ready=1;
+    np_cd_swap.count=set->count;
+#if NP_IGR_DISC_MENU
+    np_cd_swap.initial=set->initial;
+#endif
+    np_cd_swap.ready=1;
     return NULL;
 }
 #endif
