@@ -11,52 +11,169 @@
 #include "menu_disc_art.h"
 
 NpCdSwapMenuBindings np_igr_menu_discs;
+#endif
+#if NP_IGR_DISPLAY_MENU
+#include "display.h"
+#include "menu_display_art.h"
+#endif
 
+#if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU
 enum {
     RETURN_TO_LAUNCHER=0,
     KEEP_PLAYING=1,
     CHANGE_DISC=2,
     DISC_ROW_FIRST=3,
+    DISPLAY=7,
+    DISPLAY_HORIZONTAL=8,
+    DISPLAY_VERTICAL,
+    DISPLAY_WIDTH,
+    DISPLAY_SMOOTHING,
+    DISPLAY_SCANLINES,
+    DISPLAY_RESET,
+    DISPLAY_SAVE,
     CANCEL=0x20,
     CONFIRM=0x40,
-    PREVIOUS=0x9000,
-    NEXT=0x6000
+    UP=0x1000,
+    RIGHT=0x2000,
+    DOWN=0x4000,
+    LEFT=0x8000,
+    PREVIOUS=UP|LEFT,
+    NEXT=DOWN|RIGHT
 };
 
-/* POPS sets its menu choice to KEEP_PLAYING each time it enters state 1. */
+static unsigned menu_choices(unsigned choices[4]) {
+    unsigned count=0;
+    choices[count++]=KEEP_PLAYING;
+#if NP_IGR_DISC_MENU
+    NpCdSwapMenuState discs;
+    if(np_igr_menu_discs.read && np_igr_menu_discs.read(&discs))
+        choices[count++]=CHANGE_DISC;
+#endif
+#if NP_IGR_DISPLAY_MENU
+    choices[count++]=DISPLAY;
+#endif
+    choices[count++]=RETURN_TO_LAUNCHER;
+    return count;
+}
+
+#if NP_IGR_DISPLAY_MENU
+static int display_save_result;
+static unsigned display_last_row(void) {
+    return np_display_profile_state?DISPLAY_SAVE:DISPLAY_RESET;
+}
+
+static void display_input(volatile uint32_t *menu,unsigned choice,uint32_t buttons) {
+    if(buttons&CANCEL) {
+        menu[5]=DISPLAY;
+        return;
+    }
+    if(buttons&UP) {
+        if(choice>DISPLAY_HORIZONTAL)--menu[5];
+        return;
+    }
+    if(buttons&DOWN) {
+        if(choice<display_last_row())++menu[5];
+        return;
+    }
+
+    int delta=((buttons&RIGHT)!=0)-((buttons&LEFT)!=0);
+    switch(choice) {
+        case DISPLAY_HORIZONTAL:
+        case DISPLAY_VERTICAL: {
+            if(!delta || !np_display_position_available())return;
+            int32_t *position=choice==DISPLAY_HORIZONTAL?&np_display_settings.x:&np_display_settings.y;
+            int limit=choice==DISPLAY_HORIZONTAL?NP_DISPLAY_X_LIMIT:NP_DISPLAY_Y_LIMIT;
+            if(*position+delta < -limit || *position+delta > limit)return;
+            *position+=delta;
+            break;
+        }
+        case DISPLAY_WIDTH: {
+            int width=np_display_settings.width+delta;
+            if(!delta || width < -NP_DISPLAY_WIDTH_LIMIT || width > NP_DISPLAY_WIDTH_LIMIT ||
+               (width && !np_display_width_available(width)))return;
+            np_display_settings.width=width;
+            break;
+        }
+        case DISPLAY_SMOOTHING:
+            if(!delta && !(buttons&CONFIRM))return;
+            np_display_settings.smoothing=delta?delta>0:!np_display_settings.smoothing;
+            break;
+        case DISPLAY_SCANLINES:
+            if(!delta && !(buttons&CONFIRM))return;
+            if(!np_display_scanlines_available() && !np_display_settings.scanlines)return;
+            np_display_settings.scanlines=delta?delta>0:!np_display_settings.scanlines;
+            break;
+        case DISPLAY_RESET:
+            if(!(buttons&CONFIRM))return;
+            np_display_settings=(NpDisplaySettings){0};
+            break;
+        case DISPLAY_SAVE:
+            if(buttons&CONFIRM && np_display_profile_state)
+                display_save_result=np_display_save()?1:-1;
+            return;
+        default:
+            return;
+    }
+    display_save_result=0;
+    np_display_apply();
+}
+#endif
+
+/* POPS sets the selection to KEEP_PLAYING when it enters the active menu. */
 uint32_t np_igr_menu_buttons(volatile uint32_t *menu) {
     uint32_t buttons=menu[0];
     unsigned choice=menu[5];
-    NpCdSwapMenuState discs;
-    if(!np_igr_menu_discs.read || !np_igr_menu_discs.read(&discs)) {
-        if(choice>=CHANGE_DISC)menu[5]=KEEP_PLAYING;
-        return buttons;
+#if NP_IGR_DISPLAY_MENU
+    if(choice>=DISPLAY_HORIZONTAL && choice<=DISPLAY_SAVE) {
+        display_input(menu,choice,buttons);
+        return 0;
     }
-    if(choice<DISC_ROW_FIRST) {
-        if(buttons&CANCEL)return CANCEL;
-        if(buttons&PREVIOUS) {
-            if(choice==RETURN_TO_LAUNCHER)menu[5]=CHANGE_DISC;
-            else if(choice==CHANGE_DISC)menu[5]=KEEP_PLAYING;
+#endif
+#if NP_IGR_DISC_MENU
+    NpCdSwapMenuState discs;
+    int have_discs=np_igr_menu_discs.read && np_igr_menu_discs.read(&discs);
+    if(choice>=DISC_ROW_FIRST && choice<DISPLAY) {
+        unsigned slot=choice-DISC_ROW_FIRST;
+        if(!have_discs)menu[5]=KEEP_PLAYING;
+        else if(buttons&CANCEL || slot>=discs.count)menu[5]=CHANGE_DISC;
+        else if(buttons&PREVIOUS) {
+            if(slot>0)--menu[5];
         }else if(buttons&NEXT) {
-            if(choice==KEEP_PLAYING)menu[5]=CHANGE_DISC;
-            else if(choice==CHANGE_DISC)menu[5]=RETURN_TO_LAUNCHER;
-        }else if(buttons&CONFIRM) {
-            if(choice!=CHANGE_DISC)return CONFIRM;
-            if(!discs.pending)menu[5]=DISC_ROW_FIRST+(discs.current+1)%discs.count;
+            if(slot+1<discs.count)++menu[5];
+        }else if(buttons&CONFIRM && np_igr_menu_discs.request(slot)) {
+            /* Native Keep Playing resumes gameplay before disc insertion. */
+            menu[5]=KEEP_PLAYING;
+            return CONFIRM;
         }
         return 0;
     }
-
-    unsigned slot=choice-DISC_ROW_FIRST;
-    if(buttons&CANCEL || slot>=discs.count)menu[5]=CHANGE_DISC;
-    else if(buttons&PREVIOUS) {
-        if(slot>0)--menu[5];
-    }else if(buttons&NEXT) {
-        if(slot+1<discs.count)++menu[5];
-    }else if(buttons&CONFIRM && np_igr_menu_discs.request(slot)) {
-        /* Native Keep Playing fades out and restores gameplay before insertion. */
+#endif
+    unsigned choices[4];
+    unsigned count=menu_choices(choices);
+    if(count==2) {
+        if(choice>=CHANGE_DISC)menu[5]=KEEP_PLAYING;
+        return buttons;
+    }
+    unsigned selected=0;
+    while(selected+1<count && choices[selected]!=choice)++selected;
+    if(choices[selected]!=choice) {
+        selected=0;
         menu[5]=KEEP_PLAYING;
-        return CONFIRM;
+    }
+    if(buttons&CANCEL)return CANCEL;
+    if(buttons&PREVIOUS) {
+        if(selected>0)menu[5]=choices[selected-1];
+    }else if(buttons&NEXT) {
+        if(selected+1<count)menu[5]=choices[selected+1];
+    }else if(buttons&CONFIRM) {
+        if(choice==RETURN_TO_LAUNCHER || choice==KEEP_PLAYING)return CONFIRM;
+#if NP_IGR_DISC_MENU
+        if(choice==CHANGE_DISC && have_discs && !discs.pending)
+            menu[5]=DISC_ROW_FIRST+(discs.current+1)%discs.count;
+#endif
+#if NP_IGR_DISPLAY_MENU
+        if(choice==DISPLAY)menu[5]=DISPLAY_HORIZONTAL;
+#endif
     }
     return 0;
 }
@@ -107,47 +224,134 @@ static void logo(void) {
         np_menu_rect(231+x,126+y,right-x,bottom-y,RGB(255,255,255));
     }
 }
-#if NP_IGR_DISC_MENU
-static void menu_row(int y,const NpMenuLabel *text,const NpMenuLabel *tail,int selected) {
+#if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU
+static uint32_t draw_row(int y,int height,const NpMenuLabel *text,const NpMenuLabel *tail,int selected) {
     uint32_t background=selected?HIGHLIGHT:PANEL;
-    np_menu_rect(108,y,424,35,selected?ACCENT:EDGE);
-    np_menu_rect(109,y+1,422,33,background);
-    label(122,y+(35-(int)text->height)/2,selected?INK:MUTED,background,text);
-    if(tail)label(518-(int)tail->width,y+(35-(int)tail->height)/2,MUTED,background,tail);
+    np_menu_rect(108,y,424,height,selected?ACCENT:EDGE);
+    np_menu_rect(109,y+1,422,height-2,background);
+    label(122,y+(height-(int)text->height)/2,selected?INK:MUTED,background,text);
+    if(tail)label(518-(int)tail->width,y+(height-(int)tail->height)/2,MUTED,background,tail);
+    return background;
 }
 
-static int draw_disc_menu(unsigned choice) {
-    NpCdSwapMenuState discs;
-    if(!np_igr_menu_discs.read || !np_igr_menu_discs.read(&discs))return 0;
-    static const NpMenuLabel *const disc_labels[]={
-        &np_menu_disc1,&np_menu_disc2,&np_menu_disc3,&np_menu_disc4
-    };
-    np_menu_rect(64,94,512,260,PANEL);
-    np_menu_rect(65,95,510,258,EDGE);
-    np_menu_rect(67,97,506,254,PANEL);
-    if(choice<DISC_ROW_FIRST) {
-        logo();
-        menu_row(171,&np_menu_play,NULL,choice==KEEP_PLAYING);
-        menu_row(214,&np_menu_change_disc,discs.pending?&np_menu_swapping:
-            discs.failed?&np_menu_swap_failed:NULL,choice==CHANGE_DISC);
-        menu_row(257,&np_menu_return,NULL,choice==RETURN_TO_LAUNCHER);
-        label(320-(int)np_menu_note.width/2,309,MUTED,PANEL,&np_menu_note);
+static void menu_row(int y,const NpMenuLabel *text,const NpMenuLabel *tail,int selected) {
+    draw_row(y,34,text,tail,selected);
+}
+
+static void extended_panel(void) {
+    np_menu_rect(64,93,512,269,PANEL);
+    np_menu_rect(65,94,510,267,EDGE);
+    np_menu_rect(67,96,506,263,PANEL);
+}
+
+#if NP_IGR_DISPLAY_MENU
+static void position_value(int y,int value,uint32_t background) {
+    unsigned magnitude=(unsigned)(value<0?-value:value);
+    const NpMenuLabel *ones=display_digits[magnitude%10];
+    int x=518-(int)ones->width;
+    label(x,y,MUTED,background,ones);
+    if(magnitude>=10) {
+        const NpMenuLabel *tens=display_digits[magnitude/10];
+        x-=(int)tens->width;
+        label(x,y,MUTED,background,tens);
+    }
+    if(value) {
+        const NpMenuLabel *sign=value<0?&np_menu_minus:&np_menu_plus;
+        label(x-(int)sign->width,y,MUTED,background,sign);
+    }
+}
+
+static void draw_display(unsigned choice) {
+    const NpMenuLabel *positions[]={&np_menu_horizontal,&np_menu_vertical};
+    int values[]={np_display_settings.x,np_display_settings.y};
+    const NpMenuLabel *unavailable=&np_menu_unavailable;
+    int position_ok=np_display_position_available();
+    extended_panel();
+    int first=np_display_profile_state?117:129;
+    int spacing=np_display_profile_state?32:36;
+    int row_height=spacing-2;
+    label(320-(int)np_menu_display.width/2,np_display_profile_state?98:105,INK,PANEL,&np_menu_display);
+    for(unsigned i=0;i<2;++i) {
+        int y=first+(int)i*spacing;
+        uint32_t background=draw_row(y,row_height,positions[i],position_ok?NULL:unavailable,
+            choice==DISPLAY_HORIZONTAL+i);
+        if(position_ok)position_value(y+(row_height-12)/2,values[i],background);
+    }
+    int width=np_display_settings.width;
+    const NpMenuLabel *width_label=unavailable;
+    if(np_display_width_available(width))
+        width_label=width<0?&np_menu_width_narrow:width>0?&np_menu_width_wide:&np_menu_width_normal;
+    draw_row(first+2*spacing,row_height,&np_menu_horizontal_width,width_label,choice==DISPLAY_WIDTH);
+    draw_row(first+3*spacing,row_height,&np_menu_smoothing,
+        np_display_settings.smoothing?&np_menu_on:&np_menu_off,choice==DISPLAY_SMOOTHING);
+    const NpMenuLabel *scanlines=unavailable;
+    if(np_display_scanlines_available())
+        scanlines=np_display_scanlines_active()?&np_menu_on:
+            np_display_settings.scanlines?&np_menu_waiting:&np_menu_off;
+    draw_row(first+4*spacing,row_height,&np_menu_scanlines,scanlines,choice==DISPLAY_SCANLINES);
+    draw_row(first+5*spacing,row_height,&np_menu_reset_display,NULL,choice==DISPLAY_RESET);
+    if(np_display_profile_state) {
+        const NpMenuLabel *status=display_save_result>0?&np_menu_display_saved:
+            display_save_result<0?&np_menu_display_save_failed:NULL;
+        draw_row(first+6*spacing,row_height,&np_menu_save_display,status,choice==DISPLAY_SAVE);
+    }
+    int footer=348;
+    label(320-(int)np_menu_display_controls.width/2,footer,MUTED,PANEL,&np_menu_display_controls);
+}
+#endif
+
+static int draw_extended_menu(unsigned choice) {
+#if NP_IGR_DISPLAY_MENU
+    np_display_prepare_scanlines();
+    if(choice>=DISPLAY_HORIZONTAL && choice<=DISPLAY_SAVE) {
+        draw_display(choice);
         return 1;
     }
-
-    label(320-(int)np_menu_change_disc.width/2,124,INK,PANEL,&np_menu_change_disc);
-    for(unsigned slot=0;slot<discs.count;++slot)
-        menu_row(151+(int)slot*42,disc_labels[slot],
-            slot==discs.current && !discs.lid_open?&np_menu_inserted:NULL,
-            choice==DISC_ROW_FIRST+slot);
+#endif
+#if NP_IGR_DISC_MENU
+    NpCdSwapMenuState discs;
+    int have_discs=np_igr_menu_discs.read && np_igr_menu_discs.read(&discs);
+    if(have_discs && choice>=DISC_ROW_FIRST && choice<DISPLAY) {
+        static const NpMenuLabel *const labels[]={
+            &np_menu_disc1,&np_menu_disc2,&np_menu_disc3,&np_menu_disc4
+        };
+        extended_panel();
+        label(320-(int)np_menu_change_disc.width/2,124,INK,PANEL,&np_menu_change_disc);
+        for(unsigned slot=0;slot<discs.count;++slot)
+            menu_row(151+(int)slot*42,labels[slot],
+                slot==discs.current && !discs.lid_open?&np_menu_inserted:NULL,
+                choice==DISC_ROW_FIRST+slot);
+        return 1;
+    }
+#endif
+    unsigned choices[4];
+    unsigned count=menu_choices(choices);
+    if(count==2)return 0;
+    extended_panel();
+    logo();
+    for(unsigned i=0;i<count;++i) {
+        const NpMenuLabel *name=&np_menu_play,*tail=NULL;
+        if(choices[i]==RETURN_TO_LAUNCHER)name=&np_menu_return;
+#if NP_IGR_DISC_MENU
+        if(choices[i]==CHANGE_DISC) {
+            name=&np_menu_change_disc;
+            tail=discs.pending?&np_menu_swapping:discs.failed?&np_menu_swap_failed:NULL;
+        }
+#endif
+#if NP_IGR_DISPLAY_MENU
+        if(choices[i]==DISPLAY)name=&np_menu_display;
+#endif
+        menu_row(161+(int)i*40,name,tail,choice==choices[i]);
+    }
+    label(320-(int)np_menu_note.width/2,count==4?329:302,MUTED,PANEL,&np_menu_note);
     return 1;
 }
 #endif
 
 void np_igr_menu_draw(void) {
     unsigned choice=np_menu_selection();
-#if NP_IGR_DISC_MENU
-    if(draw_disc_menu(choice))return;
+#if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU
+    if(draw_extended_menu(choice))return;
     if(choice>=CHANGE_DISC)choice=KEEP_PLAYING;
 #endif
     np_menu_rect(64,94,512,228,PANEL);

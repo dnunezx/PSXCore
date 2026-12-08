@@ -1303,6 +1303,14 @@ int main(int argc,char **argv) {
     if(native) {
         if(!size_np_igr_loader_blob || size_np_igr_loader_blob>NP_IGR_LOADER_END-NP_IGR_LOADER_ENTRY ||
            NP_IGR_LOADER_STATUS<NP_IGR_LOADER_ENTRY || NP_IGR_LOADER_STATUS+24>NP_IGR_LOADER_END
+#if NP_IGR_DISPLAY_MENU
+           || NP_DISPLAY_SETTINGS<NP_IGR_LOADER_ENTRY || NP_DISPLAY_SETTINGS%_Alignof(NpDisplaySettings)
+           || NP_DISPLAY_SETTINGS+sizeof(NpDisplaySettings)>NP_IGR_LOADER_END
+           || NP_DISPLAY_PROFILE_STATE<NP_IGR_LOADER_ENTRY || NP_DISPLAY_PROFILE_STATE%4
+           || NP_DISPLAY_PROFILE_STATE+4>NP_IGR_LOADER_END
+           || NP_DISPLAY_UPLOAD_PENDING<NP_IGR_LOADER_ENTRY || NP_DISPLAY_UPLOAD_PENDING%4
+           || NP_DISPLAY_UPLOAD_PENDING+4>NP_IGR_LOADER_END
+#endif
 #if NP_IGR_DISC_MENU
            || NP_IGR_MENU_DISCS<NP_IGR_LOADER_ENTRY || NP_IGR_MENU_DISCS%_Alignof(NpCdSwapMenuBindings)
            || NP_IGR_MENU_DISCS+sizeof(NpCdSwapMenuBindings)>NP_IGR_LOADER_END
@@ -1317,7 +1325,15 @@ int main(int argc,char **argv) {
             goto rejected;
         }
         uintptr_t menu_input=0;
-#if NP_IGR_DISC_MENU
+#if NP_IGR_DISPLAY_MENU
+        menu_input=NP_IGR_MENU_INPUT;
+        error=np_runtime_igr_display_plan(NP_DISPLAY_MODE_HOOK,NP_DISPLAY_BUFFER_HOOK,
+            NP_DISPLAY_PREPARE_HOOK,NP_IGR_LOADER_END,&patch_set);
+        if(error) {
+            trace("PSXCORE rejected=%s\n",error);
+            goto rejected;
+        }
+#elif NP_IGR_DISC_MENU
         if(np_file_disc_set_selected())menu_input=NP_IGR_MENU_INPUT;
 #endif
         error=np_runtime_igr_menu_plan((void *)NP_BOOT_STAGE,3166988,&elf,
@@ -1465,6 +1481,13 @@ int main(int argc,char **argv) {
         memcpy((void *)NP_IGR_LOADER_ENTRY,np_igr_loader_blob,size_np_igr_loader_blob);
         memset((void *)(NP_IGR_LOADER_ENTRY+size_np_igr_loader_blob),0,
             NP_IGR_LOADER_END-NP_IGR_LOADER_ENTRY-size_np_igr_loader_blob);
+#if NP_IGR_DISPLAY_MENU
+        if(file_launch && !np_file_probe_only) {
+            NpDisplaySettings *settings=(void *)NP_DISPLAY_SETTINGS;
+            *(unsigned *)NP_DISPLAY_PROFILE_STATE=np_file_load_display(settings);
+            *(unsigned *)NP_DISPLAY_UPLOAD_PENDING=settings->scanlines;
+        }
+#endif
 #if NP_IGR_DISC_MENU
         if(np_file_disc_set_selected()) {
             NpCdSwapMenuBindings *discs=(void *)NP_IGR_MENU_DISCS;

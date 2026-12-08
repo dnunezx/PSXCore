@@ -5,8 +5,13 @@ EE_CFLAGS = -G0 -Os -Wall -Wextra -Werror -DNEWLIB_PORT_AWARE
 NP_IGR_RETURN_PATH ?= mc0:/BOOT/BOOT.ELF
 NP_IGR_RESET_DEBUG ?= 0
 NP_IGR_DISC_MENU ?= 0
-ifeq ($(NP_IGR_DISC_MENU),1)
+NP_IGR_DISPLAY_MENU ?= 0
+IGR_MENU_INPUT := $(if $(filter 1,$(NP_IGR_DISC_MENU) $(NP_IGR_DISPLAY_MENU)),1,0)
+ifeq ($(IGR_MENU_INPUT),1)
 EE_OBJS += menu_input.o
+endif
+ifeq ($(NP_IGR_DISPLAY_MENU),1)
+EE_OBJS += display.o display_hook.o
 endif
 EE_LINKFILE = linkfile
 EE_LDFLAGS = -Wl,-Map=igrloader.map
@@ -20,9 +25,15 @@ igrloader_config.h: FORCE
 	printf '#define NP_IGR_RETURN_PATH "%s"\n' '$(NP_IGR_RETURN_PATH)' > igrloader_config.tmp
 	printf '#define NP_IGR_RESET_DEBUG %s\n' '$(NP_IGR_RESET_DEBUG)' >> igrloader_config.tmp
 	printf '#define NP_IGR_DISC_MENU %s\n' '$(NP_IGR_DISC_MENU)' >> igrloader_config.tmp
+	printf '#define NP_IGR_DISPLAY_MENU %s\n' '$(NP_IGR_DISPLAY_MENU)' >> igrloader_config.tmp
 	if ! cmp -s igrloader_config.tmp $@; then cp igrloader_config.tmp $@; fi
 main.o: igrloader_config.h target.h
 menu.o: menu.c menu_art.h menu_disc_art.h ../cdswap.h igrloader_config.h
+ifeq ($(NP_IGR_DISPLAY_MENU),1)
+menu.o: menu_display_art.h display.h
+endif
+display.o menu.o: ../../include/psxcore_display.h
+display.o: display.c display.h
 igr.o: ../../src/igr.c
 	$(EE_CC) $(EE_CFLAGS) $(EE_INCS) -c $< -o $@
 linkfile: $(PS2SDK)/ee/startup/linkfile Makefile
@@ -31,6 +42,6 @@ igrloader.bin: $(EE_BIN)
 	$(EE_OBJCOPY) -O binary $< $@
 igrloader_symbols.h: $(EE_BIN)
 	$(EE_TOOL_PREFIX)nm -n $< > igrloader.nm
-	awk '$$3 == "_end" {print "#define NP_IGR_LOADER_END 0x" $$1 "u"; n++} $$3 == "np_igr_loader_entry" {print "#define NP_IGR_LOADER_ENTRY 0x" $$1 "u"; n++} $$3 == "np_igr_return_status" {print "#define NP_IGR_LOADER_STATUS 0x" $$1 "u"; n++} $$3 == "np_igr_menu_draw" {print "#define NP_IGR_MENU_DRAW 0x" $$1 "u"; n++} $$3 == "np_igr_menu_input" {print "#define NP_IGR_MENU_INPUT 0x" $$1 "u"; n++} $$3 == "np_igr_menu_discs" {print "#define NP_IGR_MENU_DISCS 0x" $$1 "u"; n++} END {if (n != 4 + 2 * $(NP_IGR_DISC_MENU)) exit 1}' igrloader.nm > $@
+	awk '$$3 == "_end" {print "#define NP_IGR_LOADER_END 0x" $$1 "u"; n++} $$3 == "np_igr_loader_entry" {print "#define NP_IGR_LOADER_ENTRY 0x" $$1 "u"; n++} $$3 == "np_igr_return_status" {print "#define NP_IGR_LOADER_STATUS 0x" $$1 "u"; n++} $$3 == "np_igr_menu_draw" {print "#define NP_IGR_MENU_DRAW 0x" $$1 "u"; n++} $$3 == "np_igr_menu_input" {print "#define NP_IGR_MENU_INPUT 0x" $$1 "u"; n++} $$3 == "np_igr_menu_discs" {print "#define NP_IGR_MENU_DISCS 0x" $$1 "u"; n++} $$3 == "np_display_mode_hook" {print "#define NP_DISPLAY_MODE_HOOK 0x" $$1 "u"; n++} $$3 == "np_display_buffer_hook" {print "#define NP_DISPLAY_BUFFER_HOOK 0x" $$1 "u"; n++} $$3 == "np_display_settings" {print "#define NP_DISPLAY_SETTINGS 0x" $$1 "u"; n++} $$3 == "np_display_profile_state" {print "#define NP_DISPLAY_PROFILE_STATE 0x" $$1 "u"; n++} $$3 == "np_display_upload_pending" {print "#define NP_DISPLAY_UPLOAD_PENDING 0x" $$1 "u"; n++} $$3 == "np_display_prepare_hook" {print "#define NP_DISPLAY_PREPARE_HOOK 0x" $$1 "u"; n++} END {if (n != 4 + $(IGR_MENU_INPUT) + $(NP_IGR_DISC_MENU) + 6 * $(NP_IGR_DISPLAY_MENU)) exit 1}' igrloader.nm > $@
 include $(PS2SDK)/samples/Makefile.pref
 include $(PS2SDK)/samples/Makefile.eeglobal

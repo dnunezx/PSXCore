@@ -16,5 +16,9 @@ const char *np_file_runtime_path(const NpFileLaunchRequest *request,const char *
 void np_file_storage_exit(void);
 int np_file_read_asset(const NpFileLaunchRequest *request,const char *name,void *target,
     unsigned bytes,const unsigned char hash[32]);
+#if NP_IGR_DISPLAY_MENU
+#include "psxcore_display.h"
+int np_file_load_display(NpDisplaySettings *settings);
+#endif
 extern int np_file_probe_only;
 #endif
