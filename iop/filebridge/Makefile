@@ -1,6 +1,6 @@
 IOP_BIN = ../../build/psxcore_filebridge.irx
 .DEFAULT_GOAL := all
-IOP_OBJS = bridge.o native.o worker.o file.o vcd.o boot_sha256.o imports.o
+IOP_OBJS = bridge.o native.o worker.o file.o vcd.o cue.o sha1.o boot_sha256.o imports.o
 IOP_OBJS_DIR = ../../build/filebridge/
 IOP_INCS = -I../../include
 IOP_CFLAGS = -O2 -Wall -Wextra -Werror -DNP_FILE_IO_ONLY -DIOMANX_OLD_NAME_ADDDELDRV=0
@@ -27,9 +27,14 @@ $(IOP_OBJS_DIR)file.o: ../../src/file.c
 	$(IOP_CC) $(IOP_CFLAGS) $(IOP_INCS) -c $< -o $@
 $(IOP_OBJS_DIR)vcd.o: ../../src/vcd.c
 	$(IOP_CC) $(IOP_CFLAGS) $(IOP_INCS) -c $< -o $@
+$(IOP_OBJS_DIR)cue.o: ../../src/cue.c ../../include/psxcore_cue.h ../../include/psxcore_cdtoc.h
+	$(IOP_CC) $(IOP_CFLAGS) $(IOP_INCS) -c $< -o $@
+$(IOP_OBJS_DIR)sha1.o: ../../src/sha1.c ../../include/psxcore_hash.h
+	$(IOP_CC) $(IOP_CFLAGS) $(IOP_INCS) -c $< -o $@
 $(IOP_OBJS_DIR)boot_sha256.o: ../../src/boot_sha256.c ../../include/psxcore_boot.h ../../include/psxcore_hash.h
 	$(IOP_CC) $(IOP_CFLAGS) $(IOP_INCS) -c $< -o $@
 
+$(IOP_OBJS_DIR)bridge.o $(IOP_OBJS_DIR)file.o: ../../include/psxcore_cue.h
 $(IOP_OBJS_DIR)bridge.o: disc_tail.h
 $(IOP_OBJS_DIR)bridge.o: ../../include/psxcore_mmce.h ../../include/psxcore_boot.h card_commit.h
 $(IOP_OBJS_DIR)card_commit.o: card_commit.h irx_imports.h ../cardread/card_bus.h ../../include/psxcore_mmce.h

@@ -6,8 +6,8 @@
 #include <stdio.h>
 #include <thsemap.h>
 #include <thbase.h>
+#include <sysmem.h>
 #if NP_MMCE_READONLY
 #include <intrman.h>
-#include <sysmem.h>
 #endif
 #include "native.h"

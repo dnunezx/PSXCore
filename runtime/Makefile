@@ -5,7 +5,7 @@ NP_MMCE_READONLY ?= 0
 ifeq ($(NP_MMCE_READONLY),1)
 FILE_MODULES += sio2man mmceman psxcore_cardread
 endif
-EE_OBJS = reverbexact.o main.o startup_failure.o file_storage.o file.o file_patch.o vcd.o sha1.o transfer.o hooks.o memoryaccess.o memoryaccess_asm.o returndelay.o gtecolor.o rgb24.o gp0.o loopcycles.o codeguard_asm.o codeguard.o boot_elf.o boot_sha256.o compat.o launch.o patch.o runtime_corrections.o $(addsuffix _irx.o,$(FILE_MODULES))
+EE_OBJS = reverbexact.o main.o startup_failure.o file_storage.o file.o file_patch.o vcd.o cue.o disc_serial.o sha1.o transfer.o hooks.o memoryaccess.o memoryaccess_asm.o returndelay.o gtecolor.o rgb24.o gp0.o loopcycles.o codeguard_asm.o codeguard.o boot_elf.o boot_sha256.o compat.o launch.o patch.o runtime_corrections.o $(addsuffix _irx.o,$(FILE_MODULES))
 EE_INCS = -I../../include
 EE_OBJS += gamepatches.o
 EE_OBJS += hdtv.o hdtv_asm.o

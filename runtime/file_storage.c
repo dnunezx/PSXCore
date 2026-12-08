@@ -1,5 +1,6 @@
 /* Original standalone ATA/USB FAT32/exFAT backend. Frontend-independent. */
 #include "file_storage.h"
+#include "psxcore_cue.h"
 #include "startup_diag.h"
 #include "psxcore_hash.h"
 #include "psxcore_boot.h"
@@ -74,6 +75,10 @@ static uint32_t selected_backend=NP_FILE_BACKEND_ATA;
 /* Zero inherits the game backend, preserving initial/post-reset defaults. */
 static uint32_t selected_save_backend;
 static int native_storage;
+/* The POPS header digest stays in the request. The backing CUE layout has
+ * its own identity, checked through remount and bridge initialization. */
+static unsigned char cue_layout_identity[20];
+static int cue_layout_measured;
 int np_file_probe_only;
 /* The POPSLoader ATA transport reports its BDM name as "mass". The
  * bootstrap SDK ATA transport reports "ata"; keep the two sessions apart. */
@@ -181,70 +186,84 @@ static int read_all(int fd,void *buffer,unsigned count) {
 static int read_at(int fd,uint32_t offset,void *buffer,unsigned count) {
     return fileXioLseek64(fd,offset,SEEK_SET)!=offset || read_all(fd,buffer,count)?-1:0;
 }
-static uint32_t le32(const unsigned char *p){return p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;}
-static uint32_t be32(const unsigned char *p){return (uint32_t)p[0]<<24|(uint32_t)p[1]<<16|(uint32_t)p[2]<<8|p[3];}
-static int iso_sector(int fd,uint64_t bytes,uint32_t lba,unsigned char data[2048]) {
-    uint64_t offset=NP_VCD_DATA_OFFSET+(uint64_t)lba*2352;
-    unsigned char raw[2352];
-    if(offset>bytes || sizeof(raw)>bytes-offset || read_at(fd,(uint32_t)offset,raw,sizeof(raw)))return -1;
-    static const unsigned char sync[12]={0,255,255,255,255,255,255,255,255,255,255,0};
-    if(memcmp(raw,sync,12))return -1;
-    unsigned start=raw[15]==1?16:raw[15]==2?24:0;
-    if(!start || (start==24 && ((raw[18]&0x20) || memcmp(raw+16,raw+20,4))))return -1;
-    memcpy(data,raw+start,2048);return 0;
+static int serial_read_at(void *context,uint32_t offset,void *buffer,unsigned count)
+{
+    return read_at(*(const int *)context,offset,buffer,count);
 }
-/* Serial comes from bounded ISO9660 SYSTEM.CNF content, never the filename. */
-static void serial(int fd,uint64_t bytes,char out[16],int *dashed) {
-    unsigned char data[2048],text[4097];out[0]=0;*dashed=0;
-    if(iso_sector(fd,bytes,16,data) || data[0]!=1 || memcmp(data+1,"CD001",5) || data[6]!=1)return;
-    const unsigned char *record=data+156;
-    if(record[0]<34 || !(record[25]&2) || le32(record+2)!=be32(record+6) || le32(record+10)!=be32(record+14))return;
-    uint32_t extent=le32(record+2),size=le32(record+10);
-    if(!size || size>65536)return;
-    for(unsigned block=0;block<(size+2047)/2048;++block) {
-        if(iso_sector(fd,bytes,extent+block,data))return;
-        unsigned limit=size-block*2048;if(limit>2048)limit=2048;
-        for(unsigned offset=0;offset<limit;) {
-            record=data+offset;unsigned n=record[0];if(!n)break;
-            if(n<34 || n>limit-offset || record[32]>n-33)return;
-            if(record[32]==12 && !memcmp(record+33,"SYSTEM.CNF;1",12) && !(record[25]&2) &&
-               le32(record+2)==be32(record+6) && le32(record+10)==be32(record+14)) {
-                uint32_t cnf=le32(record+2),length=le32(record+10);
-                if(!length || length>4096)return;
-                for(unsigned i=0;i<(length+2047)/2048;++i) {
-                    unsigned char sector[2048];if(iso_sector(fd,bytes,cnf+i,sector))return;
-                    unsigned take=length-i*2048;if(take>2048)take=2048;
-                    memcpy(text+i*2048,sector,take);
-                }
-                text[length]=0;
-                for(unsigned p=0;p+4<length;++p) {
-                    if(p && text[p-1]!='\n' && text[p-1]!='\r')continue;
-                    while(p<length && (text[p]==' ' || text[p]=='\t'))++p;
-                    if(p+4>=length || memcmp(text+p,"BOOT",4))continue;
-                    p+=4;while(p<length && (text[p]==' ' || text[p]=='\t'))++p;
-                    if(p>=length || text[p++]!='=')return;
-                    while(p<length && (text[p]==' ' || text[p]=='\t'))++p;
-                    if(p+6>length || memcmp(text+p,"cdrom:",6))return;
-                    p+=6;while(p<length && (text[p]=='\\' || text[p]=='/'))++p;
-                    unsigned start=p;
-                    while(p<length && text[p]!=';' && text[p]!='\r' && text[p]!='\n' && text[p]!=' ') {
-                        if(text[p]=='/' || text[p]=='\\')start=p+1;
-                        ++p;
-                    }
-                    if(p-start==11) {
-                        char candidate[16]={0};memcpy(candidate,text+start,11);
-                        int valid=(candidate[4]=='_' || candidate[4]=='-') && candidate[8]=='.';
-                        for(unsigned i=0;i<11;++i)if(i!=4 && i!=8)
-                            valid&=i<4?(candidate[i]>='A'&&candidate[i]<='Z'):(candidate[i]>='0'&&candidate[i]<='9');
-                        if(valid){*dashed=candidate[4]=='-';candidate[4]='_';memcpy(out,candidate,16);}
-                    }
-                    return;
-                }
-                return;
-            }
-            offset+=n;
+static int image_device(int fd,const NpFileLaunchRequest *request)
+{
+    char driver[8]={0};
+    uint32_t device=UINT32_MAX;
+    return fileXioIoctl2(fd,USBMASS_IOCTL_GET_DRIVERNAME,NULL,0,driver,sizeof(driver))<0 ||
+        fileXioIoctl2(fd,USBMASS_IOCTL_GET_DEVICE_NUMBER,NULL,0,&device,sizeof(device))<0 ||
+        !memchr(driver,0,sizeof(driver)) || strcmp(driver,storage_driver(request->disc.backend)) ||
+        device!=request->disc.device;
+}
+static int cue_open_backing(void *context,const char *path,uint32_t *bytes)
+{
+    iox_stat_t st;
+    if(fileXioGetStat(path,&st)<0 || !FIO_S_ISREG(st.mode) || st.hisize || !st.size ||
+       st.size>INT32_MAX)return -1;
+    int fd=fileXioOpen(path,FIO_O_RDONLY,0);
+    if(fd<0)return fd;
+    if(image_device(fd,context)) {
+        fileXioClose(fd);
+        return -1;
+    }
+    *bytes=st.size;
+    return fd;
+}
+static int cue_close_backing(void *context,int fd)
+{
+    (void)context;
+    return fileXioClose(fd);
+}
+static int cue_seek_backing(void *context,int fd,uint32_t offset)
+{
+    (void)context;
+    return fileXioLseek64(fd,offset,SEEK_SET)==offset ? 0 : -1;
+}
+static int cue_read_backing(void *context,int fd,void *buffer,unsigned bytes)
+{
+    (void)context;
+    return fileXioRead(fd,buffer,bytes);
+}
+static const char *inspect_cue(const char *path,NpFileLaunchRequest *request,int initial,
+    unsigned char header[NP_FILE_HEADER_HASH_BYTES])
+{
+    static const NpCueIo io={cue_open_backing,cue_close_backing,cue_seek_backing,cue_read_backing};
+    NpCue *cue=malloc(sizeof(*cue));
+    if(!cue)return "cue-memory";
+    const char *error=np_cue_open(cue,path,&io,request);
+    if(!error && np_cue_read(cue,0,header,NP_FILE_HEADER_HASH_BYTES)!=NP_FILE_HEADER_HASH_BYTES)
+        error="cue-header-read";
+    if(!error) {
+        char serial[16]={0};
+        unsigned char header_sha1[20];
+        NpSha1 hash;
+        np_sha1_init(&hash);
+        np_sha1_update(&hash,header,NP_FILE_HEADER_HASH_BYTES);
+        np_sha1_final(&hash,header_sha1);
+        int dashed;
+        np_cue_serial(cue,serial,&dashed);
+        if(np_cue_close(cue)<0)error="cue-bin-close";
+        if(!error && !initial && (request->image_bytes!=cue->image_bytes ||
+            memcmp(request->header_sha1,header_sha1,sizeof(header_sha1)) ||
+            strcmp(request->serial,serial) ||
+            (cue_layout_measured && memcmp(cue_layout_identity,cue->identity,sizeof(cue_layout_identity)))))
+            error="file-image-changed";
+        if(!error && initial) {
+            request->image_bytes=cue->image_bytes;
+            memcpy(request->header_sha1,header_sha1,sizeof(request->header_sha1));
+            memcpy(request->serial,serial,sizeof(request->serial));
+        }
+        if(!error) {
+            memcpy(cue_layout_identity,cue->identity,sizeof(cue_layout_identity));
+            cue_layout_measured=1;
         }
     }
+    free(cue);
+    return error;
 }
 /* Fixed-size header and bounded ISO metadata only. No full-image hash or
  * per-game metadata sidecar is required before or after the IOP reset. */
@@ -266,6 +285,7 @@ static const char *inspect(const char *path,NpFileLaunchRequest *r,int initial) 
         np_startup_context("%s",inspect_context);
         return status<0?"file-image-stat":"file-image-not-regular";
     }
+    if(np_cue_filename(path))return inspect_cue(path,r,initial,head);
     uint64_t bytes=((uint64_t)before.hisize<<32)|before.size;
     if(bytes>INT32_MAX)return "file-image-size";
     if(!initial && bytes!=r->image_bytes)return "file-image-changed";
@@ -273,16 +293,12 @@ static const char *inspect(const char *path,NpFileLaunchRequest *r,int initial) 
     const char *error=NULL;
     if(read_all(fd,head,sizeof(head)))error="file-image-header-read";
     if(!error)error=np_vcd_check(head,sizeof(head),bytes,NULL);
-    char driver[8]={0};uint32_t device=UINT32_MAX;
-    if(!error && (fileXioIoctl2(fd,USBMASS_IOCTL_GET_DRIVERNAME,NULL,0,driver,sizeof(driver))<0 ||
-        fileXioIoctl2(fd,USBMASS_IOCTL_GET_DEVICE_NUMBER,NULL,0,&device,sizeof(device))<0 ||
-        !memchr(driver,0,sizeof(driver)) || strcmp(driver,storage_driver(r->disc.backend)) ||
-        device!=r->disc.device))error="file-image-device";
+    if(!error && image_device(fd,r))error="file-image-device";
     char actual_serial[16]={0};unsigned char actual_header[20];
     if(!error) {
         NpSha1 header;np_sha1_init(&header);np_sha1_update(&header,head,sizeof(head));np_sha1_final(&header,actual_header);
         int dashed;
-        serial(fd,bytes,actual_serial,&dashed);
+        np_disc_serial(serial_read_at,&fd,bytes,actual_serial,&dashed);
         /* Older requests left the serial empty for dashed boot filenames. */
         int serial_differs=strcmp(actual_serial,r->serial) && (r->serial[0] || !dashed);
         if(!initial && (memcmp(actual_header,r->header_sha1,20) || serial_differs))error="file-image-changed";
@@ -525,8 +541,8 @@ static const char *prepare_swap(const NpFileDiscSet *set) {
 static char disc_set_path[NP_FILE_PATH_BYTES];
 static NpFileDiscSet launch_disc_set;
 #endif
-/* POPStarter selects a VCD path in the newly initialized native mass stack.
- * Recheck the existing measured VCD identity, not the old USB location.
+/* Rediscover the selected image in the newly initialized native mass stack.
+ * Match its measured identity across the IOP reset.
  * Exactly one match is required; saves keep their path/marker constraints. */
 static const char *reopen_once(NpFileLaunchRequest *r) {
     NpFileLaunchRequest chosen;unsigned matches=0;char checked[NP_FILE_PATH_BYTES+8]={0};
@@ -563,7 +579,7 @@ static const char *reopen_once(NpFileLaunchRequest *r) {
     return error;
 }
 const char *np_file_reopen(NpFileLaunchRequest *r) {
-    np_startup_operation("Open selected VCD through native mass storage");
+    np_startup_operation("Open selected PS1 image through native mass storage");
     mounted[0]=save_mounted[0]=0;const char *error=NULL;
     for(unsigned attempt=0;attempt<50;++attempt) {
         error=reopen_once(r);
@@ -601,6 +617,7 @@ const char *np_file_prepare(int argc,char **argv,NpFileLaunchRequest *r) {
 #endif
     np_file_probe_only=0;mounted[0]=save_mounted[0]=0;
     np_file_launch_init(r);selected_backend=NP_FILE_BACKEND_ATA;selected_save_backend=0;
+    cue_layout_measured=0;
     const char *selected=NULL,*request_path=NULL,*save_root=NULL;
     char resolved_selected[NP_FILE_PATH_BYTES+8];
     int overrides=0,backend_seen=0,device_seen=0,save_backend_seen=0,save_device_seen=0;
@@ -701,9 +718,9 @@ const char *np_file_prepare(int argc,char **argv,NpFileLaunchRequest *r) {
             np_file_backend_driver(r->saves.backend),r->saves.device,r->environment,r->disc_path);
     } else {
         if(strlen(selected)<8 || strncmp(selected,"mass",4) || selected[4]<'0' || selected[4]>'9' || selected[5]!=':' ||
-           strlen(selected+6)>=sizeof(r->disc_path) || !np_file_path_valid(selected+6,sizeof(r->disc_path),0))return "file-image-path";
+           strlen(selected+6)>=sizeof(r->disc_path) || !np_file_image_path_valid(selected+6,sizeof(r->disc_path)))return "file-image-path";
         memcpy(r->disc_path,selected+6,strlen(selected+6)+1);
-        np_startup_operation("Resolve selected VCD after storage reset");
+        np_startup_operation("Resolve selected PS1 image after storage reset");
         np_startup_context("%s",selected);
         const char *error=select_initial(r,resolved_selected);if(error)return error;
         selected=resolved_selected;
@@ -943,7 +960,12 @@ const char *np_file_bridge_start(const NpFileLaunchRequest *r) {
 #endif
     };
     for(unsigned i=0;i<sizeof(values)/sizeof(*values) && values[i];++i){unsigned length=strlen(values[i])+1;if(length>sizeof(args)-n)return "file-bridge-arguments";memcpy(args+n,values[i],length);n+=length;}
+    int cue=np_cue_filename(f->disc_path);
+    if(cue && np_file_disc_set_selected())return "cue-disc-set-unsupported";
+    if(cue && !cue_layout_measured)return "cue-layout-unverified";
     if(load("psxcore_filebridge",psxcore_filebridge_irx,size_psxcore_filebridge_irx,args,n))return "file-bridge-load";
+    if(cue && fileXioDevctl("pfs0:",NP_FILE_CTL_CUE_CHECK,cue_layout_identity,sizeof(cue_layout_identity),NULL,0)<0)
+        return "cue-bridge-identity";
 #if NP_MMCE_READONLY
     if (card0_source != CARD0_FILE) {
         np_startup_operation("Bind card snapshot to in-game slot 1");

@@ -45,10 +45,11 @@ I_GetThreadId
 I_ReferThreadStatus
 I_DelayThread
 thbase_IMPORTS_end
-#if NP_MMCE_READONLY
 sysmem_IMPORTS_start
 I_AllocSysMemory
+I_FreeSysMemory
 sysmem_IMPORTS_end
+#if NP_MMCE_READONLY
 intrman_IMPORTS_start
 I_CpuSuspendIntr
 I_CpuResumeIntr

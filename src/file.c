@@ -1,5 +1,6 @@
 /* Original PSXCore direct-file validation and routing. No filesystem writes. */
 #include "psxcore_file.h"
+#include "psxcore_cue.h"
 #include "psxcore_boot.h"
 #include <limits.h>
 #include <string.h>
@@ -76,6 +77,10 @@ int np_file_path_valid(const char *p,size_t capacity,int directory) {
     }
     return directory || np_vcd_filename(p);
 }
+int np_file_image_path_valid(const char *path,size_t capacity) {
+    return np_file_path_valid(path,capacity,1) &&
+        (np_vcd_filename(path) || np_cue_filename(path));
+}
 static unsigned char lower(unsigned char c) {return c>='A' && c<='Z'?c+32:c;}
 static int same_path(const char *a,const char *b) {
     while(*a && lower(*a)==lower(*b)){++a;++b;}
@@ -121,7 +126,7 @@ const char *np_file_launch_check(const void *bytes,size_t size,NpCompatResult *r
     const char *error=np_file_endpoint_check(&r.disc,0);
     if(!error)error=np_file_endpoint_check(&r.saves,1);
     if(error)return error;
-    if(!np_file_path_valid(r.disc_path,sizeof(r.disc_path),0) ||
+    if(!np_file_image_path_valid(r.disc_path,sizeof(r.disc_path)) ||
        !np_file_path_valid(r.runtime_root,sizeof(r.runtime_root),1))return "file-launch-path";
     if(!np_file_card_pair_valid(r.cards))return "file-launch-card-paths";
     if(!memchr(r.serial,0,sizeof(r.serial)))return "file-launch-serial";
@@ -139,7 +144,7 @@ const char *np_file_route(unsigned unit,const char *name,const char *disc,const 
     if(!out || !capacity || !name || !disc || !cards)return "file-route-input";
     const char *selected;const char *suffix="";
     if(unit==0 && !strcmp(name,"/disc/disc0")) {
-        if(!np_file_path_valid(disc,NP_FILE_PATH_BYTES,0))return "file-route-disc";
+        if(!np_file_image_path_valid(disc,NP_FILE_PATH_BYTES))return "file-route-disc";
         selected=disc;
     } else {
         if(unit!=1 || !np_file_card_pair_valid(cards))return "file-route-path";

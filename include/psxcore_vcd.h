@@ -11,4 +11,7 @@ typedef struct { uint32_t sectors; unsigned tracks; } NpVcdInfo;
 const char *np_vcd_check(const unsigned char *header, size_t bytes,
                          uint64_t file_bytes, NpVcdInfo *info);
 int np_vcd_filename(const char *name);
+typedef int (*NpDiscReadAt)(void *context,uint32_t offset,void *buffer,unsigned bytes);
+/* Bounded ISO9660 SYSTEM.CNF lookup. The callback returns zero for a complete read. */
+void np_disc_serial(NpDiscReadAt read_at,void *context,uint64_t bytes,char out[16],int *dashed);
 #endif

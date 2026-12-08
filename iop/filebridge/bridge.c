@@ -1,4 +1,4 @@
-/* Original POPS pfs-path adapter. Selected VCD is always read-only.
+/* Original POPS pfs-path adapter. Disc images are read-only.
  * Uses the SDK filesystem rather than copied POPS/IOPCD implementation. */
 #ifdef NP_HOST_TEST
 #include "filebridge_stub.h"
@@ -6,6 +6,7 @@
 #include "irx_imports.h"
 #endif
 #include "psxcore_file.h"
+#include "psxcore_cue.h"
 #include "native.h"
 #include "worker.h"
 #include "disc_tail.h"
@@ -197,6 +198,33 @@ static int deny64(void){return -EACCES;}
 /* Track backing write capability per descriptor, independently of requested
  * native mode: POPS initializes existing canonical cards with O_RDWR but only
  * reads them. The backing handle remains read-only; saves use .bak instead. */
+/* Unit 0 real files use even handles. Odd handles are virtual disc cursors. */
+static NpCue *cue_image;
+static int cue_verified;
+static struct { uint32_t position; int used; } cue_handles[4];
+
+static int cue_handle(const iop_file_t *f)
+{
+    return f->unit==0 && ((uintptr_t)f->privdata & 1);
+}
+static unsigned cue_index(const iop_file_t *f)
+{
+    return (uintptr_t)f->privdata >> 1;
+}
+static int open_cue_handle(iop_file_t *f)
+{
+    if(!cue_verified)return -EIO;
+    for(unsigned i=0;i<sizeof(cue_handles)/sizeof(*cue_handles);++i) {
+        if(!cue_handles[i].used) {
+            cue_handles[i].position=0;
+            cue_handles[i].used=1;
+            f->privdata=(void *)((uintptr_t)i*2+1);
+            return 0;
+        }
+    }
+    return -EMFILE;
+}
+
 static int backing_fd(const iop_file_t *f){return (int)((uintptr_t)f->privdata>>1)-1;}
 static int writable_handle(const iop_file_t *f){return ((uintptr_t)f->privdata&1)!=0;}
 /* Native USB seeks backward across a cluster can be expensive.
@@ -263,6 +291,7 @@ static int execute_bridge_open(iop_file_t *f,const char *name,int flags,int mode
         flags |= FIO_O_EXCL;
     }
 #endif
+    if(f->unit==0 && cue_image)return leave(open_cue_handle(f));
     int fd=iomanX_open(target,flags,mode);
     if(fd>=0) {
         if(fd>INT_MAX/2-1){iomanX_close(fd);return leave(-EOVERFLOW);}
@@ -294,6 +323,13 @@ static int execute_bridge_close(iop_file_t *f) {
         return leave(0);
     }
 #endif
+    if(cue_handle(f)) {
+        cue_handles[cue_index(f)].used=0;
+        f->privdata=NULL;
+        for(unsigned i=0;i<sizeof(cue_handles)/sizeof(*cue_handles);++i)
+            if(cue_handles[i].used)return leave(0);
+        return leave(np_cue_close(cue_image));
+    }
     int writing=writable_handle(f);
     DiscReadState *state=disc_read_state(backing_fd(f));
     int result=iomanX_close(backing_fd(f));
@@ -317,6 +353,12 @@ static int execute_bridge_read(iop_file_t *f,void *p,int n) {
         return leave((int)count);
     }
 #endif
+    if(cue_handle(f)) {
+        uint32_t *position=&cue_handles[cue_index(f)].position;
+        int result=np_cue_read(cue_image,*position,p,(unsigned)n);
+        if(result>0)*position+=(uint32_t)result;
+        return leave(result<0 ? -EIO : result);
+    }
     DiscReadState *state=f->unit==0?disc_read_state(backing_fd(f)):NULL;
     int result=state?np_disc_tail_read(&state->tail,backing_fd(f),p,n,iomanX_read):
         iomanX_read(backing_fd(f),p,n);
@@ -344,6 +386,14 @@ static s64 execute_bridge_seek64(iop_file_t *f,s64 offset,int whence) {
         return leave((int)*position);
     }
 #endif
+    if(cue_handle(f)) {
+        uint32_t *position=&cue_handles[cue_index(f)].position;
+        s64 base=whence==0 ? 0 : whence==1 ? *position : cue_image->image_bytes;
+        if(offset < -base || offset > (s64)cue_image->image_bytes-base)
+            return leave(-EINVAL);
+        *position=(uint32_t)(base+offset);
+        return leave((int)*position);
+    }
     DiscReadState *state=f->unit==0?disc_read_state(backing_fd(f)):NULL;
     s64 result;
     int64_t cached;
@@ -413,6 +463,11 @@ static int execute_bridge_stat(iop_file_t *f,const char *name,iox_stat_t *st) {
     iox_stat_t result;memset(&result,0,sizeof(result));
     e=iomanX_getstat(target,&result);
     if(e>=0 && directory && !FIO_S_ISDIR(result.mode))e=-ENOTDIR;
+    if(e>=0 && f->unit==0 && cue_image) {
+        if(!cue_verified)return leave(-EIO);
+        result.size=cue_image->image_bytes;
+        result.hisize=0;
+    }
     if(e>=0)memcpy(st,&result,sizeof(result));
     return leave(e);
 }
@@ -515,7 +570,14 @@ static int execute_bridge_devctl(iop_file_t *f,const char *name,int cmd,void *ar
         return register_disc_set(arg,arglen);
     }
 #endif
-    (void)arg;
+    if((unsigned)cmd==NP_FILE_CTL_CUE_CHECK) {
+        if(f->unit || !name || *name || size || !arg || !cue_image ||
+           arglen!=sizeof(cue_image->identity))return -EINVAL;
+        int error=enter();if(error)return error;
+        if(memcmp(arg,cue_image->identity,sizeof(cue_image->identity)))return leave(-EIO);
+        cue_verified=1;
+        return leave(0);
+    }
     if(f->unit!=1 || !name || *name || arglen)return -EINVAL;
     if((unsigned)cmd==NP_FILE_CTL_FLUSH)return execute_bridge_sync(f,name,0);
     if((unsigned)cmd!=NP_FILE_CTL_STATUS || !buffer || size!=16)return -EINVAL;
@@ -605,22 +667,20 @@ static int reject_start(int registered) {
      * Return 2 so the EE loader rejects this incomplete startup. */
     if(registered && iomanX_DelDrv("pfs")<0)return MODULE_REMOVABLE_END;
     if(np_file_worker_stop()<0)return MODULE_REMOVABLE_END;
+    if(cue_image) {
+        FreeSysMemory(cue_image);
+        cue_image=NULL;
+    }
     if(lock>=0){DeleteSema(lock);lock=-1;}
     return MODULE_NO_RESIDENT_END;
 }
 /* Startup filesystem work also belongs on the dedicated worker stack. */
-static int bind_path(const char *target,const char *expected_driver,unsigned expected_device,DiskBinding *out) {
-    /* The native POPSLoader ATA BDM names its block device "mass" while the
-     * frontend/backend contract remains "ata". USB continues to report usb. */
-    const char *native_driver=!strcmp(expected_driver,"ata")?"mass":expected_driver;
-    int fd=iomanX_open(target,FIO_O_RDONLY,0);
-    if(fd<0)return fd;
+static int bind_fd(int fd,const char *native_driver,unsigned expected_device,DiskBinding *out) {
     char actual_driver[8]={0};unsigned actual_device=~0u;u64 lba=0;
     int identity=iomanX_ioctl2(fd,USBMASS_IOCTL_GET_DRIVERNAME,NULL,0,actual_driver,sizeof(actual_driver));
     if(identity>=0)identity=iomanX_ioctl2(fd,USBMASS_IOCTL_GET_DEVICE_NUMBER,NULL,0,&actual_device,sizeof(actual_device));
     if(identity>=0)identity=iomanX_ioctl2(fd,USBMASS_IOCTL_GET_LBA,NULL,0,&lba,sizeof(lba));
-    int closed=iomanX_close(fd);
-    if(identity<0 || closed<0 || !memchr(actual_driver,0,sizeof(actual_driver)) ||
+    if(identity<0 || !memchr(actual_driver,0,sizeof(actual_driver)) ||
        strcmp(actual_driver,native_driver) || actual_device!=expected_device)return -ENODEV;
     memset(out,0,sizeof(*out));
     struct block_device *list[20]={0};bdm_get_bd(list,20);
@@ -634,6 +694,49 @@ static int bind_path(const char *target,const char *expected_driver,unsigned exp
     if(!drive || !drive->flush || drive->sectorSize!=512)return -ENODEV;
     out->offset=drive->sectorOffset;memcpy(out->driver,actual_driver,sizeof(out->driver));out->device=actual_device;
     return 0;
+}
+static int bind_path(const char *target,const char *expected_driver,unsigned expected_device,DiskBinding *out)
+{
+    /* The native BDMA ATA target reports "mass". The frontend uses "ata". */
+    const char *native_driver=!strcmp(expected_driver,"ata") ? "mass" : expected_driver;
+    int fd=iomanX_open(target,FIO_O_RDONLY,0);
+    if(fd<0)return fd;
+    int result=bind_fd(fd,native_driver,expected_device,out);
+    int closed=iomanX_close(fd);
+    if(result<0)return result;
+    return closed<0 ? -ENODEV : 0;
+}
+static int cue_open_backing(void *context,const char *path,uint32_t *bytes)
+{
+    const DiskBinding *expected=context;
+    iox_stat_t st;
+    if(iomanX_getstat(path,&st)<0 || !FIO_S_ISREG(st.mode) || st.hisize || !st.size ||
+       st.size>INT32_MAX)return -EIO;
+    int fd=iomanX_open(path,FIO_O_RDONLY,0);
+    if(fd<0)return fd;
+    DiskBinding actual;
+    int result=bind_fd(fd,expected->driver,expected->device,&actual);
+    if(result<0 || actual.drive!=expected->drive) {
+        iomanX_close(fd);
+        return -ENODEV;
+    }
+    *bytes=st.size;
+    return fd;
+}
+static int cue_close_backing(void *context,int fd)
+{
+    (void)context;
+    return iomanX_close(fd);
+}
+static int cue_seek_backing(void *context,int fd,uint32_t offset)
+{
+    (void)context;
+    return iomanX_lseek64(fd,offset,0)==offset ? 0 : -EIO;
+}
+static int cue_read_backing(void *context,int fd,void *buffer,unsigned bytes)
+{
+    (void)context;
+    return iomanX_read(fd,buffer,bytes);
 }
 static int marker_matches(const char *selected,const unsigned char expected[16]) {
     if(!np_file_volume_id_present(expected))return 0;
@@ -662,6 +765,18 @@ static int bind_device(const char *expected_driver,unsigned expected_device) {
 #endif
         e=bind_path(target,expected_save_driver,expected_save_device,&bindings[1]);if(e)return e;
     }
+    if(np_cue_filename(disc)) {
+        static const NpCueIo io={cue_open_backing,cue_close_backing,cue_seek_backing,cue_read_backing};
+        cue_image=AllocSysMemory(ALLOC_FIRST,sizeof(*cue_image),NULL);
+        if(!cue_image)return -ENOMEM;
+        memcpy(target,root,rn);
+        memcpy(target+rn,disc,dn+1);
+        const char *error=np_cue_open(cue_image,target,&io,&bindings[0]);
+        if(error) {
+            printf("PSXCORE cue=refused reason=%s\n",error);
+            return -EIO;
+        }
+    }
     removed=0;save_failed=0;return 0;
 }
 #if NP_CD_SWAP
@@ -671,7 +786,7 @@ static int bind_device(const char *expected_driver,unsigned expected_device) {
 static int register_disc_set(const void *arg,unsigned n) {
     if(!arg || n!=sizeof(disc_candidate))return -EINVAL;
     int error=enter();if(error)return error;
-    if(disc_opened || disc_set.count || writers)return leave(-EBUSY);
+    if(cue_image || disc_opened || disc_set.count || writers)return leave(-EBUSY);
     memcpy(&disc_candidate,arg,n);
     unsigned backend=!strcmp(expected_save_driver,"ata")?NP_FILE_BACKEND_ATA:NP_FILE_BACKEND_USB;
     unsigned char binding[32];

@@ -28,6 +28,7 @@
 #define NP_FILE_CARD1 "/POPS/ps1emu/card1"
 #define NP_FILE_CTL_FLUSH 0x50584301u
 #define NP_FILE_CTL_STATUS 0x50584302u
+#define NP_FILE_CTL_CUE_CHECK 0x50584304u
 /* The runtime uses the selected existing pair; frontends may provision cards. */
 typedef struct {
     uint32_t backend, device, required, reserved;
@@ -41,7 +42,8 @@ typedef struct {
     NpFileEndpoint disc, saves;
     char disc_path[NP_FILE_PATH_BYTES],runtime_root[128];
     char cards[2][NP_FILE_PATH_BYTES],serial[16];
-    /* Bounded header/session check; optional precomputed hash for profiles. */
+    /* POPS-facing header identity and optional precomputed hash for profiles.
+     * For CUE launches, image_bytes is the size of the virtual VCD. */
     unsigned char header_sha1[20],disc_sha256[32];
     unsigned char disc_volume[16],save_volume[16];
     uint32_t reserved;
@@ -68,6 +70,7 @@ const char *np_file_launch_check(const void *bytes,size_t size,NpCompatResult *r
 /* Projection for compatibility guards; Sony uses hdd0:__common for saves. */
 const char *np_file_launch_native(const NpFileLaunchRequest *file,NpLaunchRequest *native);
 int np_file_path_valid(const char *path,size_t capacity,int directory);
+int np_file_image_path_valid(const char *path,size_t capacity);
 /* Fixed POPS names map to the frontend-selected shared cards; .bak writes
  * remain Sony's save transaction. The frontend owns card creation/deletion. */
 int np_file_card_path_valid(const char *path);
