@@ -18,7 +18,7 @@ int np_file_read_asset(const NpFileLaunchRequest *request,const char *name,void 
     unsigned bytes,const unsigned char hash[32]);
 #if NP_IGR_DISPLAY_MENU
 #include "psxcore_display.h"
-int np_file_load_display(NpDisplaySettings *settings);
+int np_file_load_display(NpDisplayProfile *profile);
 #endif
 extern int np_file_probe_only;
 #endif

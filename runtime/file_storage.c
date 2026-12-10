@@ -946,13 +946,14 @@ static int publish_card_snapshot(void)
 #endif
 
 #if NP_IGR_DISPLAY_MENU
-int np_file_load_display(NpDisplaySettings *settings) {
-    NpDisplaySettings loaded={0};
+int np_file_load_display(NpDisplayProfile *profile) {
+    NpDisplayProfile loaded={0};
     int state=fileXioDevctl(NP_DISPLAY_PROFILE_DEVICE,NP_FILE_CTL_DISPLAY_LOAD,NULL,0,
         &loaded,sizeof(loaded));
     if((state!=NP_DISPLAY_READY && state!=NP_DISPLAY_RESTORED) ||
-       !np_display_settings_valid(&loaded))return NP_DISPLAY_UNAVAILABLE;
-    *settings=loaded;
+       !np_display_settings_valid(&loaded.settings) ||
+       loaded.library_preset>=NP_DISPLAY_CUSTOM)return NP_DISPLAY_UNAVAILABLE;
+    *profile=loaded;
     return state;
 }
 #endif

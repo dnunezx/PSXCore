@@ -30,12 +30,13 @@ _Static_assert(SCANLINE_PAGE*8192+
     (SCANLINE_WIDTH/64)*((SCANLINE_HEIGHT+31)/32)*8192<=4*1024*1024,
     "scanline plane must fit in GS local memory");
 
-NpDisplaySettings np_display_settings;
+NpDisplayProfile np_display_profile;
 unsigned np_display_profile_state;
 unsigned np_display_upload_pending;
-/* Read by the native framebuffer hook even while a mode suspends blending. */
-unsigned np_display_blend_requested;
-static unsigned mask_preset,blend_active,mode_seen,smoothing_applied;
+enum { DISPLAY_BLEND=1, DISPLAY_TRIM=2 };
+/* Read by the native framebuffer hook. Zero keeps its stock-write path. */
+unsigned np_display_buffer_override;
+static unsigned mask_preset,blend_active,mode_seen,smoothing_selected;
 static uint64_t last_pmode;
 
 #ifdef NP_DISPLAY_TEST
@@ -44,7 +45,7 @@ extern uint64_t np_display_read_long(uint32_t address);
 extern void np_display_write_word(uint32_t address,uint32_t value);
 extern void np_display_write_long(uint32_t address,uint64_t value);
 extern void np_display_upload_finish(void);
-extern int np_display_save_settings(const NpDisplaySettings *settings);
+extern int np_display_profile_request(unsigned command,const void *arg,unsigned bytes);
 #else
 static uint32_t np_display_read_word(uint32_t address) {
     return *(volatile uint32_t *)(uintptr_t)address;
@@ -59,12 +60,11 @@ static void np_display_write_long(uint32_t address,uint64_t value) {
     *(volatile uint64_t *)(uintptr_t)address=value;
 }
 
-static int np_display_save_settings(const NpDisplaySettings *settings) {
+static int np_display_profile_request(unsigned command,const void *arg,unsigned bytes) {
     /* Pinned POPS file RPC uses its regular thread semaphore and supplies the
      * EE arguments in a0..a3 and t0..t1. The bridge owns the actual path. */
     typedef int (*NativeDevctl)(const char *,unsigned,const void *,unsigned,void *,unsigned);
-    return ((NativeDevctl)(uintptr_t)0x233b18)(NP_DISPLAY_PROFILE_DEVICE,
-        NP_FILE_CTL_DISPLAY_SAVE,settings,sizeof(*settings),NULL,0);
+    return ((NativeDevctl)(uintptr_t)0x233b18)(NP_DISPLAY_PROFILE_DEVICE,command,arg,bytes,NULL,0);
 }
 
 static void np_display_upload_finish(void) {
@@ -73,7 +73,23 @@ static void np_display_upload_finish(void) {
 #endif
 
 int np_display_save(void) {
-    return np_display_profile_state && np_display_save_settings(&np_display_settings)==0;
+    return np_display_profile_state &&
+        np_display_profile_request(NP_FILE_CTL_DISPLAY_SAVE,&np_display_settings,sizeof(np_display_settings))==0;
+}
+
+int np_display_save_library(unsigned preset) {
+    if(!np_display_profile_state || preset>=NP_DISPLAY_CUSTOM ||
+       np_display_profile_request(NP_FILE_CTL_DISPLAY_SAVE_LIBRARY,&preset,sizeof(preset)))return 0;
+    np_display_profile.library_preset=preset;
+    return 1;
+}
+
+int np_display_use_library(void) {
+    if(!np_display_profile_state || np_display_profile_request(NP_FILE_CTL_DISPLAY_USE_LIBRARY,NULL,0))return 0;
+    np_display_settings=(NpDisplaySettings){0};
+    np_display_set_preset(&np_display_settings,np_display_profile.library_preset);
+    np_display_apply();
+    return 1;
 }
 
 /* These fields are owned by the native GS submitter. The menu can add one
@@ -165,15 +181,40 @@ static uint64_t positioned(uint64_t display) {
         clamp_position(x,0xfff) | (uint64_t)clamp_position(y,0x7ff)<<12;
 }
 
-static int can_blend(uint64_t display,uint64_t buffer,unsigned preset) {
-    /* Both effects use direct progressive 16-bit NTSC/PAL scanout while
-     * the native game framebuffer is in the first MiB. */
+static int direct_scanout(uint64_t display,uint64_t buffer) {
     unsigned format=(unsigned)((buffer>>15)&31);
-    unsigned height=(unsigned)((display>>44)&2047)+1;
-    if(!np_display_position_available() || (np_display_read_word(NATIVE_SMODE2)&1) ||
-       (display>>27&3) || height>SCANLINE_HEIGHT || (buffer&511) ||
-       (format!=2 && format!=10) || (buffer>>9&63)!=16 || (last_pmode&3)!=1)return 0;
+    return np_display_position_available() && !(np_display_read_word(NATIVE_SMODE2)&1) &&
+        !(display>>27&3) && !(buffer&511) && (format==2 || format==10) &&
+        (buffer>>9&63)==16 && (last_pmode&3)==1;
+}
 
+static int trim_scanout(uint64_t *display,uint64_t *buffer) {
+    if(!direct_scanout(*display,*buffer))return 0;
+    const uint8_t *trim=np_display_settings.trim;
+    unsigned magh=(unsigned)(*display>>23&15)+1;
+    unsigned left=trim[NP_TRIM_LEFT]*magh,top=trim[NP_TRIM_TOP];
+    unsigned width=left+trim[NP_TRIM_RIGHT]*magh,height=top+trim[NP_TRIM_BOTTOM];
+    if(width>(*display>>32&4095) || height>(*display>>44&2047) ||
+       (*display&4095)+left>4095 || (*display>>12&2047)+top>2047 ||
+       (*buffer>>32&2047)+trim[NP_TRIM_LEFT]>2047 || (*buffer>>43&2047)+top>2047)return 0;
+
+    /* Crop without rescaling. Advance both the source origin and output
+     * origin on the left/top, then shorten the window at both ends. */
+    *display+=left+((uint64_t)top<<12)-((uint64_t)width<<32)-((uint64_t)height<<44);
+    *buffer+=((uint64_t)trim[NP_TRIM_LEFT]<<32)+((uint64_t)top<<43);
+    return 1;
+}
+
+int np_display_trim_available(void) {
+    if(!mode_seen)return 0;
+    uint64_t display=positioned(np_display_read_long(NATIVE_DISPLAY));
+    uint64_t buffer=np_display_read_long(NATIVE_BUFFER);
+    return trim_scanout(&display,&buffer);
+}
+
+static int can_blend(uint64_t display,uint64_t buffer,unsigned preset,unsigned mask_top) {
+    unsigned height=(unsigned)((display>>44)&2047)+1;
+    if(!direct_scanout(display,buffer) || height+mask_top>SCANLINE_HEIGHT)return 0;
     if(preset==NP_SCANLINES_BEAM)
         return height>1 && ((display>>12)&2047)<2047;
 
@@ -182,8 +223,13 @@ static int can_blend(uint64_t display,uint64_t buffer,unsigned preset) {
 }
 
 int np_display_scanlines_available(void) {
-    return mode_seen && can_blend(positioned(np_display_read_long(NATIVE_DISPLAY)),
-        np_display_read_long(NATIVE_BUFFER),np_display_settings.scanlines);
+    if(!mode_seen)return 0;
+    uint64_t display=positioned(np_display_read_long(NATIVE_DISPLAY));
+    uint64_t buffer=np_display_read_long(NATIVE_BUFFER);
+    unsigned top=0;
+    if(np_display_buffer_override&DISPLAY_TRIM && trim_scanout(&display,&buffer))
+        top=np_display_settings.trim[NP_TRIM_TOP];
+    return can_blend(display,buffer,np_display_settings.scanlines,top);
 }
 
 int np_display_scanlines_active(void) {
@@ -194,7 +240,10 @@ static void publish(uint64_t framebuffer) {
     uint64_t display=positioned(np_display_read_long(NATIVE_DISPLAY));
     uint64_t pmode=last_pmode;
     unsigned preset=np_display_settings.scanlines;
-    blend_active=np_display_blend_requested && can_blend(display,framebuffer,preset);
+    unsigned top=0;
+    if(np_display_buffer_override&DISPLAY_TRIM && trim_scanout(&display,&framebuffer))
+        top=np_display_settings.trim[NP_TRIM_TOP];
+    blend_active=(np_display_buffer_override&DISPLAY_BLEND) && can_blend(display,framebuffer,preset,top);
     np_display_write_long(GS_DISPFB2,framebuffer);
     np_display_write_long(GS_DISPLAY2,display);
     if(blend_active && preset==NP_SCANLINES_BEAM) {
@@ -208,7 +257,7 @@ static void publish(uint64_t framebuffer) {
     }else if(blend_active) {
         /* Circuit 1 supplies the selected opacity of black on alternating
          * rows. Circuit 2 reads the untouched game image. */
-        np_display_write_long(GS_DISPFB1,SCANLINE_PAGE | ((SCANLINE_WIDTH/64)<<9));
+        np_display_write_long(GS_DISPFB1,SCANLINE_PAGE | ((SCANLINE_WIDTH/64)<<9) | (uint64_t)top<<43);
         np_display_write_long(GS_DISPLAY1,(display&~(UINT64_C(15)<<23)) | (UINT64_C(15)<<23));
         pmode=(pmode&~UINT64_C(0xe3))|0x43;
     }else{
@@ -225,13 +274,21 @@ static void texture_filter(void) {
     /* The game-specific texture path has its own override. */
     if(!np_display_read_word(NATIVE_TEXTURE_OVERRIDE))
         np_display_write_word(NATIVE_TEXTURE_FILTER,enabled);
-    smoothing_applied=enabled;
+}
+
+static void display_overrides(void) {
+    unsigned preset=np_display_settings.scanlines;
+    const uint8_t *trim=np_display_settings.trim;
+    np_display_buffer_override=
+        (preset==NP_SCANLINES_BEAM || (preset && preset==mask_preset)?DISPLAY_BLEND:0) |
+        (trim[0] || trim[1] || trim[2] || trim[3]?DISPLAY_TRIM:0);
 }
 
 void np_display_apply(void) {
-    if(smoothing_applied!=np_display_settings.smoothing)texture_filter();
+    smoothing_selected=1;
+    if((np_display_read_word(NATIVE_TEXTURE_OPTIONS)&1)!=np_display_settings.smoothing)texture_filter();
     unsigned preset=np_display_settings.scanlines;
-    np_display_blend_requested=preset==NP_SCANLINES_BEAM || (preset && preset==mask_preset);
+    display_overrides();
     np_display_upload_pending=preset && preset<=NP_SCANLINES_STRONG && preset!=mask_preset;
     if(mode_seen)publish(np_display_read_long(NATIVE_BUFFER));
 }
@@ -239,13 +296,12 @@ void np_display_apply(void) {
 void np_display_publish_mode(uint64_t pmode) {
     last_pmode=pmode;
     mode_seen=1;
-    if(np_display_settings.scanlines==NP_SCANLINES_BEAM)np_display_blend_requested=1;
-    if(np_display_settings.smoothing || np_display_profile_state==NP_DISPLAY_RESTORED) {
+    display_overrides();
+    if(smoothing_selected || np_display_settings.smoothing || np_display_profile_state==NP_DISPLAY_RESTORED) {
         if((np_display_read_word(NATIVE_TEXTURE_OPTIONS)&1)!=np_display_settings.smoothing)texture_filter();
-        else smoothing_applied=np_display_settings.smoothing;
     }
     if(np_display_settings.x || np_display_settings.y || np_display_settings.width ||
-       np_display_blend_requested || blend_active)
+       np_display_buffer_override || blend_active)
         publish(np_display_read_long(NATIVE_BUFFER));
     else
         np_display_write_long(GS_PMODE,pmode);
@@ -289,6 +345,6 @@ void np_display_prepare_scanlines(void) {
     np_display_upload_finish();
     mask_preset=preset;
     np_display_upload_pending=0;
-    np_display_blend_requested=1;
+    np_display_buffer_override|=DISPLAY_BLEND;
     publish(np_display_read_long(NATIVE_BUFFER));
 }

@@ -1304,8 +1304,8 @@ int main(int argc,char **argv) {
         if(!size_np_igr_loader_blob || size_np_igr_loader_blob>NP_IGR_LOADER_END-NP_IGR_LOADER_ENTRY ||
            NP_IGR_LOADER_STATUS<NP_IGR_LOADER_ENTRY || NP_IGR_LOADER_STATUS+24>NP_IGR_LOADER_END
 #if NP_IGR_DISPLAY_MENU
-           || NP_DISPLAY_SETTINGS<NP_IGR_LOADER_ENTRY || NP_DISPLAY_SETTINGS%_Alignof(NpDisplaySettings)
-           || NP_DISPLAY_SETTINGS+sizeof(NpDisplaySettings)>NP_IGR_LOADER_END
+           || NP_DISPLAY_PROFILE<NP_IGR_LOADER_ENTRY || NP_DISPLAY_PROFILE%_Alignof(NpDisplayProfile)
+           || NP_DISPLAY_PROFILE+sizeof(NpDisplayProfile)>NP_IGR_LOADER_END
            || NP_DISPLAY_PROFILE_STATE<NP_IGR_LOADER_ENTRY || NP_DISPLAY_PROFILE_STATE%4
            || NP_DISPLAY_PROFILE_STATE+4>NP_IGR_LOADER_END
            || NP_DISPLAY_UPLOAD_PENDING<NP_IGR_LOADER_ENTRY || NP_DISPLAY_UPLOAD_PENDING%4
@@ -1483,10 +1483,10 @@ int main(int argc,char **argv) {
             NP_IGR_LOADER_END-NP_IGR_LOADER_ENTRY-size_np_igr_loader_blob);
 #if NP_IGR_DISPLAY_MENU
         if(file_launch && !np_file_probe_only) {
-            NpDisplaySettings *settings=(void *)NP_DISPLAY_SETTINGS;
-            *(unsigned *)NP_DISPLAY_PROFILE_STATE=np_file_load_display(settings);
+            NpDisplayProfile *profile=(void *)NP_DISPLAY_PROFILE;
+            *(unsigned *)NP_DISPLAY_PROFILE_STATE=np_file_load_display(profile);
             *(unsigned *)NP_DISPLAY_UPLOAD_PENDING=
-                settings->scanlines && settings->scanlines<=NP_SCANLINES_STRONG;
+                profile->settings.scanlines && profile->settings.scanlines<=NP_SCANLINES_STRONG;
         }
 #endif
 #if NP_IGR_DISC_MENU

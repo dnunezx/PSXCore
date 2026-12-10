@@ -558,7 +558,7 @@ static int execute_bridge_rename(iop_file_t *f,const char *old,const char *newna
 #endif
 static int execute_bridge_devctl(iop_file_t *f,const char *name,int cmd,void *arg,unsigned arglen,void *buffer,unsigned size) {
 #if NP_IGR_DISPLAY_MENU
-    if((unsigned)cmd==NP_FILE_CTL_DISPLAY_LOAD || (unsigned)cmd==NP_FILE_CTL_DISPLAY_SAVE) {
+    if((unsigned)cmd>=NP_FILE_CTL_DISPLAY_LOAD && (unsigned)cmd<=NP_FILE_CTL_DISPLAY_USE_LIBRARY) {
         if(f->unit!=1 || !name || *name)return -EINVAL;
         return display_profile((unsigned)cmd,arg,arglen,buffer,size);
     }
