@@ -12,11 +12,15 @@
 #if NP_IGR_PROBE != 0 && NP_IGR_PROBE != 1
 #error "NP_IGR_PROBE must be 0 or 1"
 #endif
-#if NP_IGR_PROBE && (!NP_IGR_WAIT || !NP_IGR_OBSERVE || NP_CD_OBSERVE)
-#error "IGR probe requires WAIT/IGR observations and excludes CD observations"
+#if NP_IGR_PROBE && (!NP_IGR_WAIT || !NP_IGR_OBSERVE || NP_CD_OBSERVE || NP_CD_SWAP)
+#error "IGR probe requires WAIT/IGR observations in a single-disc build"
 #endif
 #if NP_IGR_WAIT
+#if NP_IGR_PROBE
+    .section ._psxcore_igr_probe_wait,"ax",@progbits
+#else
     .section ._psxcore_igr_wait,"ax",@progbits
+#endif
     .set noreorder
     .set noat
     .balign 16
@@ -33,22 +37,22 @@ np_igr_wait_begin:
     sw $t1,8($t0)
     sync
     .endm
-    .macro PROBE_ASYNC rpc,file,valid
-    la $t2,np_igr_probe_async_observation
+    .macro PROBE_COUNTERS record,first,second,first_out,second_out,valid
+    la $t2,\record
     lui $t1,0x2000
     or $t2,$t2,$t1
-    lw $t3,8($t2)
-    lw $a3,16($t2)
+    lw $t3,\first($t2)
+    lw $a3,\second($t2)
     sync
-    lw $t1,12($t2)
-    sw $t1,\rpc($t0)
-    lw $t1,20($t2)
-    sw $t1,\file($t0)
+    lw $t1,\first+4($t2)
+    sw $t1,\first_out($t0)
+    lw $t1,\second+4($t2)
+    sw $t1,\second_out($t0)
     sync
     sw $zero,\valid($t0)
-    lw $t1,8($t2)
+    lw $t1,\first($t2)
     bne $t1,$t3,91f
-    lw $t1,16($t2)
+    lw $t1,\second($t2)
     bne $t1,$a3,91f
     or $t1,$t3,$a3
     andi $t1,$t1,1
@@ -57,6 +61,22 @@ np_igr_wait_begin:
     sw $t1,\valid($t0)
 91:
     .endm
+#if NP_STATE_PROBE
+#define PROBE_DELAY 2048
+    .macro PROBE_DISC active,prefetch,rpc
+    li $a0,0x5a91c0
+    jal 0x230520
+    nop
+    sw $v0,\rpc($t0)
+    li $t2,0x502ea0
+    lw $t1,0($t2)
+    sw $t1,\active($t0)
+    lw $t1,-1544($t2) /* Native prefetch owner at 0x502898. */
+    sw $t1,\prefetch($t0)
+    .endm
+#else
+#define PROBE_DELAY 256
+#endif
     .macro PROBE_END phase
     li $t1,\phase
     sw $t1,12($t0)
@@ -139,7 +159,11 @@ np_igr_wait_once:
     lui $t1,0x2000
     or $t2,$t2,$t1
     PROBE_WORKER 64,68,112,116
-    PROBE_ASYNC 144,148,160
+    PROBE_COUNTERS np_igr_boundary_observation,40,8,168,172,184
+    PROBE_COUNTERS np_igr_probe_async_observation,8,16,144,148,160
+#if NP_STATE_PROBE
+    PROBE_DISC 192,196,208
+#endif
     mfc0 $t1,$9
     sw $t1,96($t0)
     PROBE_END 4
@@ -156,7 +180,12 @@ np_igr_wait_once:
     lui $t1,0x2000
     or $t2,$t2,$t1
     PROBE_WORKER 72,76,120,124
-    PROBE_ASYNC 152,156,164
+    PROBE_COUNTERS np_igr_boundary_observation,40,8,176,180,188
+    PROBE_COUNTERS np_igr_probe_async_observation,8,16,152,156,164
+#if NP_STATE_PROBE
+    PROBE_DISC 200,204,212
+    lw $v0,40($t0)
+#endif
     PROBE_END 5
 #endif
     bltz $v0,7f
@@ -223,6 +252,7 @@ np_igr_probe_once:
     lw $t1,16($t0)
     bnez $t1,12f
     nop
+#if !NP_STATE_PROBE
     la $t2,np_igr_observation
     lui $t1,0x2000
     or $t2,$t2,$t1
@@ -230,6 +260,7 @@ np_igr_probe_once:
     sltiu $t1,$t1,120
     bnez $t1,12f
     nop
+#endif
     /* One main-thread owner. The separate asserted reservation includes the
      * native kernel's 640-byte context below the deepest 112-byte guest frame.
      * No added frame is written on the incoming native stack. */
@@ -246,13 +277,13 @@ np_igr_probe_once:
     sw $sp,136($t0)
     li $t1,1
     sw $t1,140($t0)
-    li $t1,256
+    li $t1,PROBE_DELAY
     sw $t1,20($t0)
     mfc0 $t1,$9
     sw $t1,56($t0)
     PROBE_END 1
     jal np_igr_wait_once
-    li $a0,256
+    li $a0,PROBE_DELAY
     PROBE_BEGIN
     sw $v0,48($t0)
     mfc0 $t1,$9
@@ -296,12 +327,20 @@ np_igr_probe_once:
     .balign 16
     .globl np_igr_probe_observation
 np_igr_probe_observation:
-    .word 0x5957504e,6
+#if NP_STATE_PROBE
+    .word 0x5957504e,9
+#else
+    .word 0x5957504e,7
+#endif
     .space 16
     .word -1,-1,-1,-1,-1,-1
     .space 64
     .space 32
     .space 24
+    .space 24  /* Version 7 dispatch and serial samples. */
+#if NP_STATE_PROBE
+    .space 32  /* Native disc read, prefetch, and RPC ownership samples. */
+#endif
     .balign 16
     .globl np_igr_probe_async_observation
 np_igr_probe_async_observation:
@@ -312,7 +351,7 @@ np_igr_probe_async_observation:
 np_igr_wait_end:
 #if NP_IGR_PROBE
     /* 16-byte guard + 640-byte kernel context + 112-byte probe/wait frames.
-     * Keep this disjoint from code/records, within the existing scanout bound. */
+     * The linker keeps this disjoint from code/records in the CD TOC arena. */
     .section ._psxcore_igr_probe_stack,"aw",@progbits
     .balign 16
     .globl np_igr_probe_stack,np_igr_probe_stack_end

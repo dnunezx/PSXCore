@@ -1412,8 +1412,11 @@ np_graphics_fnv_continue:
     nop
     jr $ra
     nop
+#if NP_STATE_PROBE
+    .pushsection ._psxcore_license_adapter,"ax",@progbits
+#endif
 /* One explicit diagnostic write to an existing firmware license-string slot.
- * Require LBA 4, the exact source-line fingerprint, its NUL terminator and the
+ * Require LBA 4, a pinned source-line fingerprint, its NUL terminator and the
  * intact original destination. Neither native sectors nor disc files change. */
 np_license_adapter:
     la $t0,np_firmware_license_enabled
@@ -1442,8 +1445,17 @@ np_license_adapter:
     jal np_hook_fnv
     nop
     li $t0,0xbe8443cf
+#if NP_STATE_PROBE
+    beq $v0,$t0,25f
+    nop
+    li $t0,0x3d2e9ed2 /* Early North American license line used by SLUS-00005. */
     bne $v0,$t0,23f
     nop
+25:
+#else
+    bne $v0,$t0,23f
+    nop
+#endif
     li $a0,0x4003e9f0 /* native PS1 RAM alias independently verified at 0x201f9c */
     li $a1,71
     jal np_hook_fnv
@@ -1477,6 +1489,9 @@ np_license_adapter:
 21:
     jr $ra
     nop
+#if NP_STATE_PROBE
+    .popsection
+#endif
 /* Read only the independently verified state pointer, PC and PS1 return
  * address. No instruction bytes or game contents are emitted. */
 np_psx_snapshot:

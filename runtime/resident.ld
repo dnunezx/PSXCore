@@ -6,17 +6,29 @@
  KEEP(*(._psxcore_cd_swap.text))
  KEEP(*(._psxcore_cd_swap.data))
  np_cd_swap_end = .;
+ KEEP(*(._psxcore_state_probe.text))
+ KEEP(*(._psxcore_state_probe.data))
 } :resident
 ASSERT(. <= 0x000e9000, "runtime CD control arena overflow")
 .cd_session 0x000e9000: {
  KEEP(*(._psxcore_cd_reopen.text))
  KEEP(*(._psxcore_cd_reopen.data))
+ KEEP(*(._psxcore_license_adapter))
+ KEEP(*(._psxcore_state_probe_cd.text))
+ KEEP(*(._psxcore_state_probe_cd.data))
+ KEEP(*(._psxcore_state_probe_timer.text))
+ KEEP(*(._psxcore_state_probe_timer.data))
+ KEEP(*(._psxcore_state_probe_real.text))
+ KEEP(*(._psxcore_state_probe_real.data))
 } :resident
 ASSERT(. <= 0x000ea000, "runtime CD transport arena overflow")
 .cd_park 0x000ea000: {
  KEEP(*(._psxcore_cd_swap.tocs))
+ KEEP(*(._psxcore_igr_probe_observe))
+ KEEP(*(._psxcore_igr_probe_wait))
+ KEEP(*(._psxcore_igr_probe_stack))
 } :resident
-ASSERT(. <= 0x000eb000, "runtime CD TOC arena overflow")
+ASSERT(. <= 0x000eb000, "runtime CD TOC or pause probe arena overflow")
 .cd_gate 0x000eb000: {
  KEEP(*(._psxcore_cd_swap_runtime.entry))
  KEEP(*(._psxcore_cd_swap_runtime.text))
@@ -25,12 +37,16 @@ ASSERT(. <= 0x000eb000, "runtime CD TOC arena overflow")
  KEEP(*(._psxcore_cd_swap_runtime.data))
  . = ALIGN(16);
  KEEP(*(._psxcore_cd_swap_runtime.end))
+ KEEP(*(._psxcore_state_probe_dma.text))
+ KEEP(*(._psxcore_state_probe_dma.data))
 } :resident
 ASSERT(. <= 0x000ec000, "runtime CD scheduler arena overflow")
 /* CD admission arena; packet construction has a separate resident gap. */
 /* Shared GTE compiler adapter; all guarded redirects use this fixed entry. */
 .gte_transfer 0x000ec000: {
  KEEP(*(._psxcore_gte_transfer))
+ KEEP(*(._psxcore_state_probe_spu_dma.text))
+ KEEP(*(._psxcore_state_probe_spu_dma.data))
 } :resident
 ASSERT(np_gte_flag_write == 0x000ec000, "runtime FLAG write adapter moved")
 ASSERT(. <= 0x000ec800, "runtime GTE transfer adapter overflow")
@@ -53,6 +69,10 @@ ASSERT(. <= 0x000ef000, "runtime native GTE helpers overlap loader retirement")
  KEEP(*(._psxcore_loader_retire.text))
  KEEP(*(._psxcore_loader_retire.data))
  np_loader_retire_end = .;
+ KEEP(*(._psxcore_state_probe_file.text))
+ KEEP(*(._psxcore_state_probe_file.rodata))
+ KEEP(*(._psxcore_state_probe_file.data))
+ KEEP(*(._psxcore_state_bench.text))
 } :resident
 ASSERT(. <= 0x000f0000, "runtime loader retirement arena overflow")
 .diagnostic 0x000f0000: {
@@ -78,7 +98,6 @@ ASSERT(np_gte_swc_sxyp == 0x000f7868, "runtime SXYP SWC adapter moved")
 ASSERT(np_gte_sxyp_end <= 0x000f7880, "runtime SXYP adapters overlap color input")
 .interlace_scanout 0x000f7900: {
  KEEP(*(._psxcore_interlace_scanout))
- KEEP(*(._psxcore_igr_probe_stack))
  KEEP(*(._psxcore_spu_context))
 } :resident
 ASSERT(. <= 0x000f7d40, "runtime interlace scanout helpers overflow")

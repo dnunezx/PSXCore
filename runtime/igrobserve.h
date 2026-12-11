@@ -54,7 +54,12 @@ static const char *np_runtime_igr_observe_plan(const void *image,size_t bytes,
     };
     if(!image || !elf || !hooks || !set || !elf->count || elf->count>8 ||
        set->count>NP_PATCH_LIMIT-4)return "igr-observe-input";
-    if(begin<0xf8000 || end<=begin || end>0xff000 || (begin&15) || (end&3))
+#if NP_IGR_PROBE
+    const uintptr_t low=0xea000,high=0xeb000;
+#else
+    const uintptr_t low=0xf8000,high=0xff000;
+#endif
+    if(begin<low || end<=begin || end>high || (begin&15) || (end&3))
         return "igr-observe-resident";
     for(unsigned i=0;i<4;++i) {
         if(hooks[i]<begin || hooks[i]>=end || (hooks[i]&3))return "igr-observe-hook";

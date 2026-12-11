@@ -17,8 +17,20 @@ NpCdSwapMenuBindings np_igr_menu_discs;
 #include "menu_display_art.h"
 #endif
 
-#if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU
+#if NP_STATE_BENCH
+#include "../state_probe.h"
+#include "menu_state_art.h"
+
+NpStateMenuRequest np_igr_menu_state_request;
+#endif
+
+#if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU || NP_STATE_BENCH
 enum {
+#if NP_STATE_BENCH
+    MAX_MENU_CHOICES=6,
+#else
+    MAX_MENU_CHOICES=4,
+#endif
     RETURN_TO_LAUNCHER=0,
     KEEP_PLAYING=1,
     CHANGE_DISC=2,
@@ -42,6 +54,8 @@ enum {
     LIBRARY_PRESET,
     LIBRARY_SAVE,
     LIBRARY_USE,
+    SAVE_STATE,
+    LOAD_STATE,
     CANCEL=0x20,
     CONFIRM=0x40,
     UP=0x1000,
@@ -52,7 +66,7 @@ enum {
     NEXT=DOWN|RIGHT
 };
 
-static unsigned menu_choices(unsigned choices[4]) {
+static unsigned menu_choices(unsigned choices[MAX_MENU_CHOICES]) {
     unsigned count=0;
     choices[count++]=KEEP_PLAYING;
 #if NP_IGR_DISC_MENU
@@ -62,6 +76,12 @@ static unsigned menu_choices(unsigned choices[4]) {
 #endif
 #if NP_IGR_DISPLAY_MENU
     choices[count++]=DISPLAY;
+#endif
+#if NP_STATE_BENCH
+    if(np_igr_menu_state_request) {
+        choices[count++]=SAVE_STATE;
+        choices[count++]=LOAD_STATE;
+    }
 #endif
     choices[count++]=RETURN_TO_LAUNCHER;
     return count;
@@ -233,7 +253,7 @@ uint32_t np_igr_menu_buttons(volatile uint32_t *menu) {
         return 0;
     }
 #endif
-    unsigned choices[4];
+    unsigned choices[MAX_MENU_CHOICES];
     unsigned count=menu_choices(choices);
     if(count==2) {
         if(choice>=CHANGE_DISC)menu[5]=KEEP_PLAYING;
@@ -258,6 +278,15 @@ uint32_t np_igr_menu_buttons(volatile uint32_t *menu) {
 #endif
 #if NP_IGR_DISPLAY_MENU
         if(choice==DISPLAY)menu[5]=DISPLAY_PRESET;
+#endif
+#if NP_STATE_BENCH
+        if(np_igr_menu_state_request && (choice==SAVE_STATE || choice==LOAD_STATE)) {
+            unsigned command=choice==SAVE_STATE?NP_STATE_TEST_SAVE_RAYMAN:NP_STATE_TEST_LOAD_RAYMAN;
+            if(np_igr_menu_state_request(command)) {
+                menu[5]=KEEP_PLAYING;
+                return CONFIRM;
+            }
+        }
 #endif
     }
     return 0;
@@ -309,7 +338,7 @@ static void logo(void) {
         np_menu_rect(231+x,126+y,right-x,bottom-y,RGB(255,255,255));
     }
 }
-#if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU
+#if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU || NP_STATE_BENCH
 static uint32_t draw_row(int y,int height,const NpMenuLabel *text,const NpMenuLabel *tail,int selected) {
     uint32_t background=selected?HIGHLIGHT:PANEL;
     np_menu_rect(108,y,424,height,selected?ACCENT:EDGE);
@@ -459,7 +488,7 @@ static int draw_extended_menu(unsigned choice) {
         return 1;
     }
 #endif
-    unsigned choices[4];
+    unsigned choices[MAX_MENU_CHOICES];
     unsigned count=menu_choices(choices);
     if(count==2)return 0;
     extended_panel();
@@ -476,16 +505,27 @@ static int draw_extended_menu(unsigned choice) {
 #if NP_IGR_DISPLAY_MENU
         if(choices[i]==DISPLAY)name=&np_menu_display;
 #endif
+#if NP_STATE_BENCH
+        if(choices[i]==SAVE_STATE)name=&np_menu_save_state;
+        if(choices[i]==LOAD_STATE)name=&np_menu_load_state;
+        if(count>4)draw_row(156+(int)i*29,26,name,tail,choice==choices[i]);
+        else
+#endif
         menu_row(161+(int)i*40,name,tail,choice==choices[i]);
     }
-    label(320-(int)np_menu_note.width/2,count==4?329:302,MUTED,PANEL,&np_menu_note);
+#if NP_STATE_BENCH
+    int note_y=count>4?336:count==4?329:302;
+#else
+    int note_y=count==4?329:302;
+#endif
+    label(320-(int)np_menu_note.width/2,note_y,MUTED,PANEL,&np_menu_note);
     return 1;
 }
 #endif
 
 void np_igr_menu_draw(void) {
     unsigned choice=np_menu_selection();
-#if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU
+#if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU || NP_STATE_BENCH
     if(draw_extended_menu(choice))return;
     if(choice>=CHANGE_DISC)choice=KEEP_PLAYING;
 #endif

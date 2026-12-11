@@ -2,7 +2,11 @@
  * Original native calls only unless the separate one-shot NP_IGR_PROBE is set.
  * Observer state uses the uncached alias and independent publication counters. */
 #if NP_IGR_OBSERVE
+#if NP_IGR_PROBE
+    .section ._psxcore_igr_probe_observe,"ax",@progbits
+#else
     .section ._psxcore_igr_observe,"ax",@progbits
+#endif
     .set noreorder
     .set noat
     .balign 16
@@ -245,7 +249,17 @@ np_igr_event_observe:
     lw $t1,0($t2)
     sw $t1,84($t0)
     OBS_END 40
-#if NP_IGR_PROBE
+#if NP_STATE_PROBE
+    jal np_state_probe_tick
+    nop
+    beqz $v0,.Lstate_probe_done
+    nop
+    jal np_igr_probe_once
+    nop
+    jal np_state_probe_wait_finished
+    move $a0,$v0
+.Lstate_probe_done:
+#elif NP_IGR_PROBE
     /* One diagnostic yield after dispatch, never a pause acknowledgement. */
     jal np_igr_probe_once
     nop
@@ -266,4 +280,71 @@ np_igr_boundary_observation:
     .space 88
     .globl np_igr_observe_end
 np_igr_observe_end:
+#endif
+
+#if NP_STATE_PROBE
+    .section ._psxcore_state_probe.text,"ax",@progbits
+    .balign 16
+    .globl np_state_probe_pad_entry
+np_state_probe_pad_entry:
+    j np_state_probe_pad
+    move $a2,$s3
+    .balign 16
+    .globl np_state_display_vblank
+np_state_display_vblank:
+    /* Native EE VBLANK-start handler. Record each output boundary and the
+     * first one with display blending re-enabled, then signal as before. */
+    addiu $sp,$sp,-48
+    sq $v0,0($sp)
+    sq $v1,16($sp)
+    sq $t0,32($sp)
+    la $v0,np_state_display_observation
+    lui $t0,0x2000
+    or $v0,$v0,$t0
+    lw $v1,0($v0)
+    addiu $v1,$v1,1
+    sw $v1,0($v0)
+    lw $t0,4($v0)
+    beqz $t0,90f
+    lui $t0,0x7000
+    lbu $t0,0x3279($t0)
+    beqz $t0,90f
+    nop
+    sw $v1,8($v0)
+    sw $zero,4($v0)
+90:
+    sync
+    lq $v0,0($sp)
+    lq $v1,16($sp)
+    lq $t0,32($sp)
+    j 0x22e880
+    addiu $sp,$sp,48
+
+    .balign 16
+    .globl np_state_audio_mix_hook
+np_state_audio_mix_hook:
+    addiu $sp,$sp,-32
+    sq $ra,0($sp)
+    sq $a0,16($sp)
+    jal np_state_audio_mixed
+    nop
+    lq $ra,0($sp)
+    lq $a0,16($sp)
+    j 0x214500
+    addiu $sp,$sp,32
+
+    .balign 16
+    .globl np_state_audio_dma_hook
+np_state_audio_dma_hook:
+    addiu $sp,$sp,-48
+    sq $ra,0($sp)
+    sq $a0,16($sp)
+    sq $a1,32($sp)
+    jal np_state_audio_output
+    nop
+    lq $ra,0($sp)
+    lq $a0,16($sp)
+    lq $a1,32($sp)
+    j 0x22ebe0
+    addiu $sp,$sp,48
 #endif

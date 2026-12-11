@@ -47,15 +47,39 @@ NP_IGR_WAIT ?= 0
 export NP_IGR_WAIT
 NP_IGR_PROBE ?= 0
 export NP_IGR_PROBE
+# Instrument only the synthetic PS1 save-state fixture.
+NP_STATE_PROBE ?= 0
+export NP_STATE_PROBE
+NP_STATE_BENCH ?= 0
+export NP_STATE_BENCH
+ifeq ($(NP_STATE_BENCH),1)
+ifneq ($(NP_STATE_PROBE),1)
+$(error NP_STATE_BENCH requires NP_STATE_PROBE=1)
+endif
+endif
+ifeq ($(NP_STATE_PROBE),1)
+ifneq ($(NP_IGR_PROBE),1)
+$(error NP_STATE_PROBE requires NP_IGR_PROBE=1)
+endif
+endif
 NP_IGR_QUIT_PROBE ?= 0
 export NP_IGR_QUIT_PROBE
 # Native-menu return. No save drain or new shortcut.
 NP_IGR_RETURN ?= 1
 NP_IGR_RETURN_PATH ?= mc0:/BOOT/BOOT.ELF
 export NP_IGR_RETURN NP_IGR_RETURN_PATH
+ifeq ($(NP_STATE_BENCH),1)
+ifneq ($(NP_IGR_RETURN),1)
+$(error NP_STATE_BENCH requires the in-game return menu)
+endif
+endif
 NP_CD_OBSERVE ?= 0
 export NP_CD_OBSERVE
-NP_CD_SWAP ?= 1
+# The one-shot pause diagnostic uses the single-disc build's empty CD TOC arena.
+NP_CD_SWAP ?= $(if $(filter 1,$(NP_IGR_PROBE)),0,1)
+ifeq ($(NP_IGR_PROBE)$(NP_CD_SWAP),11)
+$(error NP_IGR_PROBE requires NP_CD_SWAP=0)
+endif
 NP_IGR_DISC_MENU ?= $(if $(filter 11,$(NP_IGR_RETURN)$(NP_CD_SWAP)),1,0)
 NP_IGR_DISPLAY_MENU ?= $(if $(filter 1,$(NP_IGR_RETURN)),1,0)
 export NP_CD_SWAP NP_IGR_DISC_MENU NP_IGR_DISPLAY_MENU
@@ -102,6 +126,9 @@ runtime: | build
 	cp src/hdtv.c runtime/hdtv.S build/runtime/
 	cp runtime/startup_failure.c runtime/startup_diag.h build/runtime/
 	cp runtime/igrwait.S runtime/igrwait.h build/runtime/
+ifeq ($(NP_STATE_PROBE),1)
+	cp runtime/state_probe.c runtime/state_probe.h build/runtime/
+endif
 	cp runtime/igrquit.S runtime/igrquit.h build/runtime/
 	cp runtime/igrreturn.h runtime/igrmenu.h build/runtime/
 ifeq ($(NP_IGR_RETURN),1)

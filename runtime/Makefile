@@ -15,6 +15,13 @@ hdtv_asm.o: hdtv.S
 main.o gamepatches.o gamepatches/rayman2.o: gamepatches.h
 EE_OBJS += igrobserve.o
 EE_OBJS += igrwait.o
+NP_STATE_PROBE ?= 0
+NP_STATE_BENCH ?= 0
+ifeq ($(NP_STATE_PROBE),1)
+EE_OBJS += state_probe.o
+state_probe.o: EE_CFLAGS += -Os -G0 -fno-jump-tables -fno-builtin -fno-tree-loop-distribute-patterns
+state_probe.o: state_probe.h
+endif
 EE_OBJS += igrquit.o
 EE_OBJS += cdobserve.o
 EE_OBJS += cdrendezvous.o
@@ -117,6 +124,8 @@ EE_CFLAGS += -DNP_POPS_BLOCK_LIMIT=$(NP_POPS_BLOCK_LIMIT)
 EE_CFLAGS += -DNP_IGR_OBSERVE=$(NP_IGR_OBSERVE)
 EE_CFLAGS += -DNP_IGR_WAIT=$(NP_IGR_WAIT)
 EE_CFLAGS += -DNP_IGR_PROBE=$(NP_IGR_PROBE)
+EE_CFLAGS += -DNP_STATE_PROBE=$(NP_STATE_PROBE)
+EE_CFLAGS += -DNP_STATE_BENCH=$(NP_STATE_BENCH)
 EE_CFLAGS += -DNP_IGR_QUIT_PROBE=$(NP_IGR_QUIT_PROBE)
 EE_CFLAGS += -DNP_IGR_RETURN=$(NP_IGR_RETURN)
 EE_CFLAGS += -DNP_CD_OBSERVE=$(NP_CD_OBSERVE)

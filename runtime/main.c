@@ -42,6 +42,10 @@ extern char np_cd_order_begin[],np_cd_order_end[];
 #if NP_IGR_WAIT
 #include "igrwait.h"
 #endif
+#if NP_STATE_PROBE
+#include "state_probe.h"
+extern void np_state_display_vblank(void),np_state_audio_mix_hook(void),np_state_audio_dma_hook(void);
+#endif
 #ifndef NP_CD_OBSERVE
 #define NP_CD_OBSERVE 0
 #endif
@@ -89,8 +93,8 @@ extern NpIgrObservation np_igr_observation;
 #if NP_IGR_PROBE != 0 && NP_IGR_PROBE != 1
 #error "NP_IGR_PROBE must be 0 or 1"
 #endif
-#if NP_IGR_PROBE && (!NP_IGR_WAIT || !NP_IGR_OBSERVE || NP_CD_OBSERVE)
-#error "IGR probe requires WAIT/IGR observations and excludes CD observations"
+#if NP_IGR_PROBE && (!NP_IGR_WAIT || !NP_IGR_OBSERVE || NP_CD_OBSERVE || NP_CD_SWAP)
+#error "IGR probe requires WAIT/IGR observations in a single-disc build"
 #endif
 #ifndef NP_IGR_QUIT_PROBE
 #define NP_IGR_QUIT_PROBE 0
@@ -113,7 +117,7 @@ extern NpIgrQuitObservation np_igr_quit_observation;
 #if NP_IGR_RETURN != 0 && NP_IGR_RETURN != 1
 #error "NP_IGR_RETURN must be 0 or 1"
 #endif
-#if NP_IGR_RETURN && (NP_IGR_QUIT_PROBE || NP_IGR_PROBE)
+#if NP_IGR_RETURN && (NP_IGR_QUIT_PROBE || (NP_IGR_PROBE && !NP_STATE_BENCH))
 #error "Native IGR return excludes quit deferral and custom wait probes"
 #endif
 #if NP_IGR_RETURN
@@ -937,6 +941,15 @@ static int profile(const NpElf *elf) {
     return 0;
 }
 int main(int argc,char **argv) {
+#if NP_STATE_BENCH
+    /* Standalone hardware test ELF, with private card files on the test USB. */
+    static char *bench_args[]={
+        "RAYTEST.ELF","--file","mass0:/POPS/RAYMAN.VCD","--backend","usb","--license",
+        "--card0","/POPS/CARDS/BENCH0.VMC","--card1","/POPS/CARDS/BENCH1.VMC",NULL
+    };
+    argc=sizeof(bench_args)/sizeof(bench_args[0])-1;
+    argv=bench_args;
+#endif
     int file_launch=argc>1;
     SifInitRpc(0);np_startup_init();
     np_startup_begin(1,"Initialize EE/RPC services");np_startup_done();
@@ -1293,7 +1306,48 @@ int main(int argc,char **argv) {
     error=np_runtime_igr_completion_plan((void *)NP_BOOT_STAGE,3166988,&elf,
         (uintptr_t)np_igr_wait_begin,(uintptr_t)np_igr_wait_end,completion_hooks,&patch_set);
     if(error){trace("PSXCORE rejected=%s\n",error);goto rejected;}
-    trace("PSXCORE igr-wait=probe-one-shot state=%08x bytes=%u delay=256 units=native pause=unavailable return=disabled\n",
+#if NP_STATE_PROBE
+    const uint32_t heap_size=NP_STATE_BUFFER_BASE-NP_BOOT_RAM_END;
+    if(queue_word(0x200184,0x3c050000,0x3c050000|(heap_size>>16)) ||
+       queue_word(0x20018c,0x24a5ffff,0x34a50000|(heap_size&0xffff))) {
+        error="state-probe-heap-size";goto rejected;
+    }
+#if !NP_STATE_BENCH
+    const uintptr_t cd_irq=(uintptr_t)np_state_cd_assert_irq;
+    if(cd_irq<0xe9000u || cd_irq>=0xea000u || (cd_irq&3u) ||
+       queue_word(0x20e660,0x0c0827e0u,0x0c000000u|((uint32_t)cd_irq>>2))) {
+        error="state-probe-cd-irq";goto rejected;
+    }
+    const uintptr_t timer_irq=(uintptr_t)np_state_timer_assert_irq;
+    if(timer_irq<0xe9000u || timer_irq>=0xea000u || (timer_irq&3u) ||
+       queue_word(0x20afe8,0x0c0827e0u,0x0c000000u|((uint32_t)timer_irq>>2))) {
+        error="state-probe-timer-irq";goto rejected;
+    }
+    const uintptr_t dma_irq=(uintptr_t)np_state_dma_assert_irq;
+    if(dma_irq<0xeb000u || dma_irq>=0xec000u || (dma_irq&3u) ||
+       queue_word(0x20a260,0x0c0827e0u,0x0c000000u|((uint32_t)dma_irq>>2))) {
+        error="state-probe-gpu-dma-irq";goto rejected;
+    }
+#endif
+    const uintptr_t display_vblank=(uintptr_t)np_state_display_vblank;
+    if(display_vblank<0xe8000u || display_vblank>=0xe9000u || (display_vblank&3u) ||
+       queue_word(0x21cda4,0x0c08ba20u,0x0c000000u|((uint32_t)display_vblank>>2))) {
+        error="state-probe-display-vblank";goto rejected;
+    }
+    const uintptr_t mix_hook=(uintptr_t)np_state_audio_mix_hook,dma_hook=(uintptr_t)np_state_audio_dma_hook;
+    if(mix_hook<0xe8000u || mix_hook>=0xe9000u || (mix_hook&3u) ||
+       dma_hook<0xe8000u || dma_hook>=0xe9000u || (dma_hook&3u)) {
+        error="state-probe-audio-resident";goto rejected;
+    }
+    const uint32_t mix_call=0x0c000000u|((uint32_t)mix_hook>>2);
+    if(queue_word(0x210bc8,0x0c085140u,mix_call) ||
+       queue_word(0x210c00,0x0c085140u,mix_call) ||
+       queue_word(0x210c24,0x0c085140u,mix_call) ||
+       queue_word(0x2140b8,0x0c08baf8u,0x0c000000u|((uint32_t)dma_hook>>2))) {
+        error="state-probe-audio-hooks";goto rejected;
+    }
+#endif
+    trace("PSXCORE igr-wait=probe-one-shot state=%08x bytes=%u units=native pause=unavailable return=disabled\n",
         (unsigned)(uintptr_t)&np_igr_probe_observation,(unsigned)sizeof(np_igr_probe_observation));
 #else
     trace("PSXCORE igr-wait=available calls=none pause=unavailable return=disabled\n");
@@ -1310,6 +1364,11 @@ int main(int argc,char **argv) {
            || NP_DISPLAY_PROFILE_STATE+4>NP_IGR_LOADER_END
            || NP_DISPLAY_UPLOAD_PENDING<NP_IGR_LOADER_ENTRY || NP_DISPLAY_UPLOAD_PENDING%4
            || NP_DISPLAY_UPLOAD_PENDING+4>NP_IGR_LOADER_END
+#endif
+#if NP_STATE_BENCH
+           || NP_IGR_MENU_STATE_REQUEST<NP_IGR_LOADER_ENTRY
+           || NP_IGR_MENU_STATE_REQUEST%_Alignof(NpStateMenuRequest)
+           || NP_IGR_MENU_STATE_REQUEST+sizeof(NpStateMenuRequest)>NP_IGR_LOADER_END
 #endif
 #if NP_IGR_DISC_MENU
            || NP_IGR_MENU_DISCS<NP_IGR_LOADER_ENTRY || NP_IGR_MENU_DISCS%_Alignof(NpCdSwapMenuBindings)
@@ -1333,6 +1392,8 @@ int main(int argc,char **argv) {
             trace("PSXCORE rejected=%s\n",error);
             goto rejected;
         }
+#elif NP_STATE_BENCH
+        menu_input=NP_IGR_MENU_INPUT;
 #elif NP_IGR_DISC_MENU
         if(np_file_disc_set_selected())menu_input=NP_IGR_MENU_INPUT;
 #endif
@@ -1344,6 +1405,13 @@ int main(int argc,char **argv) {
         }
         trace("PSXCORE igr-return=enabled trigger=native-menu saves=user-owned status=%08x bytes=24\n",
             NP_IGR_LOADER_STATUS);
+    }
+#endif
+#if NP_STATE_PROBE
+    const uintptr_t test_pad=(uintptr_t)np_state_probe_pad_entry;
+    if(test_pad<0xe8000u || test_pad>=0xe9000u || (test_pad&3u) ||
+       queue_word(0x20c07c,0x0c08a278u,0x0c000000u|((uint32_t)test_pad>>2))) {
+        error="state-probe-controller";goto rejected;
     }
 #endif
 #if NP_CD_SWAP
@@ -1487,6 +1555,12 @@ int main(int argc,char **argv) {
             *(unsigned *)NP_DISPLAY_PROFILE_STATE=np_file_load_display(profile);
             *(unsigned *)NP_DISPLAY_UPLOAD_PENDING=
                 profile->settings.scanlines && profile->settings.scanlines<=NP_SCANLINES_STRONG;
+        }
+#endif
+#if NP_STATE_BENCH
+        if(np_state_file_enabled==2) {
+            *(NpStateMenuRequest *)NP_IGR_MENU_STATE_REQUEST=np_state_bench_menu_request;
+            trace("PSXCORE checkpoint-menu=enabled save-slot=NPBENCH.BIN\n");
         }
 #endif
 #if NP_IGR_DISC_MENU
