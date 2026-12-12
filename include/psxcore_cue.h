@@ -46,6 +46,10 @@ typedef struct {
 
 int np_cue_filename(const char *name);
 const char *np_cue_open(NpCue *cue, const char *path, const NpCueIo *io, void *context);
+/* For transports that cannot read at EOF. Return zero if the open CUE still
+ * has exactly the measured size, or nonzero on mismatch or I/O failure. */
+const char *np_cue_open_with_size_check(NpCue *cue, const char *path, const NpCueIo *io,
+    void *context, int (*check_size)(void *context, int fd, uint32_t bytes));
 int np_cue_close(NpCue *cue);
 void np_cue_serial(NpCue *cue, char out[16], int *dashed);
 /* Read at a byte offset in the virtual VCD, with ordinary short reads at EOF. */

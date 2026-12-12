@@ -14,3 +14,12 @@ const char *np_file_storage_plan(uint32_t runtime,NpPatchSet *set) {
     }
     *set=next;return NULL;
 }
+
+const char *np_file_mmce_sio2_plan(uint32_t runtime,NpPatchSet *set) {
+    if(runtime!=NP_RUNTIME_KNOWN)return "file-mmce-sio2-runtime";
+    /* MMCE needs the SDK SIO2MAN before transfer. POPS would attempt to
+     * register a second SIO2MAN and exit through OSDSYS on the duplicate. */
+    static const uint32_t before[]={0x0c080076,0x0000382d,0x04430006};
+    static const uint32_t after[]={0x24020001,0x0000382d,0x04430006};
+    return np_patch_add(set,0x200324,before,after,sizeof(before));
+}

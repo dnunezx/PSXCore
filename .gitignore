@@ -22,7 +22,8 @@ POPS_IOX.PAK
 /*.md
 /compatibility/
 /tests/
-/tools/
+/tools/*
+!/tools/prepare-mmce-driver.py
 /diagnostics/
 /test-data/
 /fixtures/

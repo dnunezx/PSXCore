@@ -7,7 +7,7 @@
 #if NP_STATE_PROBE
 #include "state_probe.h"
 #endif
-#if NP_MMCE_READONLY
+#if NP_MMCE_READONLY || NP_MMCE_FILE
 #include "psxcore_mmce.h"
 #endif
 #include <limits.h>
@@ -56,8 +56,14 @@ MODULE(poweroff);
 MODULE(psxcore_powerbutton);
 MODULE(psxcore_iomanx);
 MODULE(bdma_usb_fs);MODULE(bdma_usb_bd);MODULE(bdma_ata_fs);MODULE(bdma_ata_bd);MODULE(psxcore_massproxy);
+#if NP_MMCE_READONLY || NP_MMCE_FILE
+MODULE(sio2man);
+#endif
+#if NP_MMCE_FILE
+MODULE(psxcore_mmce_file);
+#endif
 #if NP_MMCE_READONLY
-MODULE(sio2man);MODULE(mmceman);MODULE(psxcore_cardread);
+MODULE(mmceman);MODULE(psxcore_cardread);
 enum { CARD0_FILE, CARD0_PHYSICAL, CARD0_MMCE, CARD0_MMCE_WRITE, CARD0_PHYSICAL_WRITE };
 static int card0_source;
 static char mmce_game_id[11];
@@ -77,6 +83,8 @@ static char mounted[8],save_mounted[8];
 static uint32_t selected_backend=NP_FILE_BACKEND_ATA;
 /* Zero inherits the game backend, preserving initial/post-reset defaults. */
 static uint32_t selected_save_backend;
+static uint32_t selected_device;
+static int mmce_save_states;
 static int native_storage;
 /* The POPS header digest stays in the request. The backing CUE layout has
  * its own identity, checked through remount and bridge initialization. */
@@ -95,10 +103,30 @@ static int load(const char *name,const unsigned char *bytes,unsigned size,const 
     int id=SifExecModuleBuffer((void *)bytes,size,length,args,&result);
     storage_trace("PSXCORE file-module=%s id=%d result=%d\n",name,id,result);
     np_startup_context("Module %s: ID=%d result=%d",name,id,result);
-    if(id<0 || result!=0)np_startup_error("storage-module-load");else np_startup_done();
-    return id<0 || result!=0?-1:0;
+    int resident=result==0 || (!strcmp(name,"mmceman") && result==2); /* MODULE_REMOVABLE_END */
+    if(id<0 || !resident)np_startup_error("storage-module-load");else np_startup_done();
+    return id<0 || !resident?-1:0;
 }
 #define LOAD(name) do { if(load(#name,name##_irx,size_##name##_irx,NULL,0))return -1; } while(0)
+#if NP_MMCE_FILE
+static int wait_for_mmce(uint32_t device) {
+    const char *root=np_file_mmce_root(device);
+    char path[8];
+    snprintf(path,sizeof(path),"%s/",root);
+    np_startup_operation("Open the requested MMCE slot");
+    np_startup_context("%s physical slot %u",root,(unsigned)device+1);
+    for(unsigned attempt=0;attempt<8;++attempt) {
+        if(fileXioDevctl(root,NP_MMCEMAN_PING,NULL,0,NULL,0)>=0) {
+            int fd=fileXioDopen(path);
+            if(fd>=0 && fileXioDclose(fd)>=0){np_startup_done();return 0;}
+        }
+        if(attempt+1<8)usleep(100000);
+    }
+    storage_trace("PSXCORE mmce-slot-unavailable root=%s\n",root);
+    np_startup_error("mmce-slot-unavailable");
+    return -1;
+}
+#endif
 static int storage_init(int reset,int pops);
 int np_file_storage_init_pops(void) {
     /* Called only after the final, verified POPS IOP reset. The initial
@@ -112,8 +140,9 @@ int np_file_storage_init(int reset) {
 static int storage_init(int reset,int pops) {
     native_storage=pops;
     uint32_t save_backend=selected_save_backend?selected_save_backend:selected_backend;
-    if((selected_backend!=NP_FILE_BACKEND_ATA && selected_backend!=NP_FILE_BACKEND_USB) ||
-       (save_backend!=NP_FILE_BACKEND_ATA && save_backend!=NP_FILE_BACKEND_USB))return -1;
+    int mmce=NP_MMCE_FILE && selected_backend==NP_FILE_BACKEND_MMCE && save_backend==NP_FILE_BACKEND_MMCE;
+    if(!mmce && ((selected_backend!=NP_FILE_BACKEND_ATA && selected_backend!=NP_FILE_BACKEND_USB) ||
+       (save_backend!=NP_FILE_BACKEND_ATA && save_backend!=NP_FILE_BACKEND_USB)))return -1;
     if(reset) {
         unsigned i;
         np_startup_begin(3,"Submit initial IOP reset");
@@ -134,6 +163,19 @@ static int storage_init(int reset,int pops) {
         if(patched<0){np_startup_error("storage-lmb-patch");return -1;}
         np_startup_done();
     }
+#if NP_MMCE_FILE
+    if(mmce) {
+        if(pops) {
+            LOAD(poweroff);
+            LOAD(psxcore_iomanx);
+            /* The shared bridge imports BDM for ATA/USB; MMCE mounts no BDM device. */
+            LOAD(bdm);
+        } else LOAD(iomanX);
+        LOAD(fileXio);
+        LOAD(sio2man);
+        if(load("mmceman",psxcore_mmce_file_irx,size_psxcore_mmce_file_irx,NULL,0))return -1;
+    } else
+#endif
     if(pops) {
         /* The POPS image reset discards the launcher's power-button module.
          * Install its CDVD interrupt chain before native storage is exposed. */
@@ -158,7 +200,11 @@ static int storage_init(int reset,int pops) {
     storage_trace("PSXCORE file-storage=filexio-init result=%d\n",initialized);
     np_startup_context("fileXioInit result=%d",initialized);
     if(initialized<0){np_startup_error("storage-filexio-init");return -1;}
-    np_startup_done();np_startup_operation("Discover mounted storage volumes");
+    np_startup_done();
+#if NP_MMCE_FILE
+    if(mmce)return wait_for_mmce(selected_device);
+#endif
+    np_startup_operation("Discover mounted storage volumes");
     for(unsigned i=0;i<50;++i) {
         for(unsigned unit=0;unit<10;++unit) {
             char root[9];snprintf(root,sizeof(root),"mass%u:/",unit);
@@ -195,6 +241,9 @@ static int serial_read_at(void *context,uint32_t offset,void *buffer,unsigned co
 }
 static int image_device(int fd,const NpFileLaunchRequest *request)
 {
+    /* A validated mmceN: path addresses the SIO2 slot directly. CUE backing
+     * paths are relative to that same root. BDM ioctls only apply to massN:. */
+    if(NP_MMCE_FILE && request->disc.backend==NP_FILE_BACKEND_MMCE)return 0;
     char driver[8]={0};
     uint32_t device=UINT32_MAX;
     return fileXioIoctl2(fd,USBMASS_IOCTL_GET_DRIVERNAME,NULL,0,driver,sizeof(driver))<0 ||
@@ -202,8 +251,25 @@ static int image_device(int fd,const NpFileLaunchRequest *request)
         !memchr(driver,0,sizeof(driver)) || strcmp(driver,storage_driver(request->disc.backend)) ||
         device!=request->disc.device;
 }
+static int mmce_open_sized(const char *path,uint32_t *bytes) {
+    int fd=fileXioOpen(path,FIO_O_RDONLY,0);
+    if(fd>=0) {
+        int64_t size=fileXioLseek64(fd,0,SEEK_END);
+        if(size>0 && size<=INT32_MAX && fileXioLseek64(fd,0,SEEK_SET)==0) {
+            *bytes=(uint32_t)size;
+            return fd;
+        }
+        fileXioClose(fd);
+    }
+    char error[137];
+    snprintf(error,sizeof(error),"%s\n%.105s",fd<0?"mmce-file-open":"mmce-file-size-or-seek",path);
+    np_startup_error(error);
+    return fd<0?fd:-1;
+}
 static int cue_open_backing(void *context,const char *path,uint32_t *bytes)
 {
+    const NpFileLaunchRequest *request=context;
+    if(NP_MMCE_FILE && request->disc.backend==NP_FILE_BACKEND_MMCE)return mmce_open_sized(path,bytes);
     iox_stat_t st;
     if(fileXioGetStat(path,&st)<0 || !FIO_S_ISREG(st.mode) || st.hisize || !st.size ||
        st.size>INT32_MAX)return -1;
@@ -231,13 +297,18 @@ static int cue_read_backing(void *context,int fd,void *buffer,unsigned bytes)
     (void)context;
     return fileXioRead(fd,buffer,bytes);
 }
+static int mmce_cue_size(void *context,int fd,uint32_t bytes) {
+    (void)context;
+    return fileXioLseek64(fd,0,SEEK_END)!=bytes;
+}
 static const char *inspect_cue(const char *path,NpFileLaunchRequest *request,int initial,
     unsigned char header[NP_FILE_HEADER_HASH_BYTES])
 {
     static const NpCueIo io={cue_open_backing,cue_close_backing,cue_seek_backing,cue_read_backing};
     NpCue *cue=malloc(sizeof(*cue));
     if(!cue)return "cue-memory";
-    const char *error=np_cue_open(cue,path,&io,request);
+    int mmce=NP_MMCE_FILE && request->disc.backend==NP_FILE_BACKEND_MMCE;
+    const char *error=np_cue_open_with_size_check(cue,path,&io,request,mmce?mmce_cue_size:NULL);
     if(!error && np_cue_read(cue,0,header,NP_FILE_HEADER_HASH_BYTES)!=NP_FILE_HEADER_HASH_BYTES)
         error="cue-header-read";
     if(!error) {
@@ -275,24 +346,41 @@ static char inspect_context[137];
 #endif
 static const char *inspect(const char *path,NpFileLaunchRequest *r,int initial) {
     iox_stat_t before,after;unsigned char head[NP_FILE_HEADER_HASH_BYTES];
-    memset(&before,0,sizeof(before));
+    const int mmce=NP_MMCE_FILE && r->disc.backend==NP_FILE_BACKEND_MMCE;
+    const int cue=np_cue_filename(path);
+    uint64_t bytes;
+    int fd;
+    if(mmce) {
+        if(cue)return inspect_cue(path,r,initial,head);
+        uint32_t size;
+        fd=mmce_open_sized(path,&size);
+        if(fd<0)return "file-image-open";
+        bytes=size;
+        if(!initial && bytes!=r->image_bytes) {
+            fileXioClose(fd);
+            return "file-image-changed";
+        }
+    } else {
+        memset(&before,0,sizeof(before));
 #if NP_STARTUP_DIAGNOSTICS
-    snprintf(inspect_context,sizeof(inspect_context),"%.68s",path);
+        snprintf(inspect_context,sizeof(inspect_context),"%.68s",path);
 #endif
-    np_startup_context("%.68s",path);
-    int status=fileXioGetStat(path,&before);
-    if(status<0 || !FIO_S_ISREG(before.mode)) {
+        np_startup_context("%.68s",path);
+        int status=fileXioGetStat(path,&before);
+        if(status<0 || !FIO_S_ISREG(before.mode)) {
 #if NP_STARTUP_DIAGNOSTICS
-        snprintf(inspect_context,sizeof(inspect_context),"%.68s\nGetStat=%d mode=%08x",path,status,(unsigned)before.mode);
+            snprintf(inspect_context,sizeof(inspect_context),"%.68s\nGetStat=%d mode=%08x",path,status,(unsigned)before.mode);
 #endif
-        np_startup_context("%s",inspect_context);
-        return status<0?"file-image-stat":"file-image-not-regular";
+            np_startup_context("%s",inspect_context);
+            return status<0?"file-image-stat":"file-image-not-regular";
+        }
+        if(cue)return inspect_cue(path,r,initial,head);
+        bytes=((uint64_t)before.hisize<<32)|before.size;
+        if(bytes>INT32_MAX)return "file-image-size";
+        if(!initial && bytes!=r->image_bytes)return "file-image-changed";
+        fd=fileXioOpen(path,FIO_O_RDONLY,0);
+        if(fd<0)return "file-image-open";
     }
-    if(np_cue_filename(path))return inspect_cue(path,r,initial,head);
-    uint64_t bytes=((uint64_t)before.hisize<<32)|before.size;
-    if(bytes>INT32_MAX)return "file-image-size";
-    if(!initial && bytes!=r->image_bytes)return "file-image-changed";
-    int fd=fileXioOpen(path,FIO_O_RDONLY,0);if(fd<0)return "file-image-open";
     const char *error=NULL;
     if(read_all(fd,head,sizeof(head)))error="file-image-header-read";
     if(!error)error=np_vcd_check(head,sizeof(head),bytes,NULL);
@@ -306,8 +394,9 @@ static const char *inspect(const char *path,NpFileLaunchRequest *r,int initial) 
         int serial_differs=strcmp(actual_serial,r->serial) && (r->serial[0] || !dashed);
         if(!initial && (memcmp(actual_header,r->header_sha1,20) || serial_differs))error="file-image-changed";
     }
+    if(mmce && !error && fileXioLseek64(fd,0,SEEK_END)!=(int64_t)bytes)error="file-image-changed";
     if(fileXioClose(fd)<0 && !error)error="file-image-close";
-    if(!error && (fileXioGetStat(path,&after)<0 || after.size!=before.size || after.hisize!=before.hisize ||
+    if(!mmce && !error && (fileXioGetStat(path,&after)<0 || after.size!=before.size || after.hisize!=before.hisize ||
         memcmp(after.mtime,before.mtime,sizeof(before.mtime))))error="file-image-changed";
     if(!error && initial) {
         r->image_bytes=bytes;memcpy(r->header_sha1,actual_header,20);memcpy(r->serial,actual_serial,16);
@@ -315,11 +404,20 @@ static const char *inspect(const char *path,NpFileLaunchRequest *r,int initial) 
     return error;
 }
 static int card(const char *path) {
-    iox_stat_t st;unsigned char head[128];int e=fileXioGetStat(path,&st);
-    if(e<0)return e;
-    if(!FIO_S_ISREG(st.mode) || st.hisize || st.size!=NP_FILE_CARD_BYTES)return -1;
-    int fd=fileXioOpen(path,FIO_O_RDONLY,0);if(fd<0)return fd;
-    e=read_all(fd,head,sizeof(head));int closed=fileXioClose(fd);
+    unsigned char head[128];
+    int fd;
+    if(NP_MMCE_FILE && selected_backend==NP_FILE_BACKEND_MMCE) {
+        uint32_t size;
+        fd=mmce_open_sized(path,&size);
+        if(fd>=0 && size!=NP_FILE_CARD_BYTES){fileXioClose(fd);return -1;}
+    } else {
+        iox_stat_t st;int e=fileXioGetStat(path,&st);
+        if(e<0)return e;
+        if(!FIO_S_ISREG(st.mode) || st.hisize || st.size!=NP_FILE_CARD_BYTES)return -1;
+        fd=fileXioOpen(path,FIO_O_RDONLY,0);
+    }
+    if(fd<0)return fd;
+    int e=read_all(fd,head,sizeof(head));int closed=fileXioClose(fd);
     return e || closed<0 || !np_file_card_header_valid(head,sizeof(head))?-1:0;
 }
 static int root_valid(const char *root) {
@@ -347,7 +445,35 @@ static const char *root_check(const char *root,const NpFileEndpoint *endpoint) {
     const char *error=root_metadata(root,&actual);
     return error?error:actual.device!=endpoint->device?"file-volume-device":NULL;
 }
+#if NP_MMCE_FILE
+static const char *mmce_volume_read(const char *root,unsigned char id[16]) {
+    char path[64];
+    NpFileVolumeMarker marker;
+    if(join(path,sizeof(path),root,NP_FILE_VOLUME_MARKER))return "file-volume-path";
+
+    /* Check the open file directly. MMCE metadata can fail independently of
+     * read/seek, and some firmware reports an error on a read at EOF. */
+    int fd=fileXioOpen(path,FIO_O_RDONLY,0);
+    if(fd<0) {
+        storage_trace("PSXCORE marker open path=%s result=%d\n",path,fd);
+        return "mmce-marker-open: check /POPS/PSXCORE.VOLUME on the MMCE SD";
+    }
+    const char *error=NULL;
+    int64_t bytes=fileXioLseek64(fd,0,SEEK_END);
+    if(bytes<0)error="mmce-marker-seek-end";
+    else if(bytes!=(int64_t)sizeof(marker))error="mmce-marker-size: PSXCORE.VOLUME must be 64 bytes";
+    else if(fileXioLseek64(fd,0,SEEK_SET)!=0)error="mmce-marker-seek-start";
+    else if(read_all(fd,&marker,sizeof(marker)))error="mmce-marker-read";
+    int closed=fileXioClose(fd);
+    if(!error && closed<0)error="mmce-marker-close";
+    if(error)return error;
+    return np_file_volume_marker_check(&marker,sizeof(marker),id);
+}
+#endif
 static const char *volume_read(const char *root,unsigned char id[16]) {
+#if NP_MMCE_FILE
+    if(selected_backend==NP_FILE_BACKEND_MMCE)return mmce_volume_read(root,id);
+#endif
     char path[64];iox_stat_t st;NpFileVolumeMarker marker;unsigned char extra;
     memset(id,0,16);snprintf(path,sizeof(path),"%s/POPS",root);
     int parent=fileXioGetStat(path,&st);
@@ -449,6 +575,7 @@ static const char *cards(const NpFileLaunchRequest *r) {
         if(join(path,sizeof(path),save_mounted,r->cards[i]))return "file-save-path";
         int e=card(path);
         if(e)return absent(e)?"file-save-card-missing":"file-save-card-invalid";
+        if(NP_MMCE_FILE && r->saves.backend==NP_FILE_BACKEND_MMCE)continue;
         static const char *const suffix[]={".bak",".new"};
         for(unsigned j=0;j<2;++j) {
             snprintf(path,sizeof(path),"%s%s%s",save_mounted,r->cards[i],suffix[j]);
@@ -462,13 +589,41 @@ static const char *cards(const NpFileLaunchRequest *r) {
 static const char *storage_contract(const NpFileLaunchRequest *r) {
     const char *error=np_file_launch_check(r,sizeof(*r),NULL);if(error)return error;
     const NpFileLaunchRequest *f=r;
-    if((f->disc.backend!=NP_FILE_BACKEND_ATA && f->disc.backend!=NP_FILE_BACKEND_USB) ||
-       (f->saves.backend!=NP_FILE_BACKEND_ATA && f->saves.backend!=NP_FILE_BACKEND_USB))return "file-storage-backend-unimplemented";
+    int mmce=NP_MMCE_FILE && f->disc.backend==NP_FILE_BACKEND_MMCE && f->saves.backend==NP_FILE_BACKEND_MMCE;
+    if(!mmce && ((f->disc.backend!=NP_FILE_BACKEND_ATA && f->disc.backend!=NP_FILE_BACKEND_USB) ||
+       (f->saves.backend!=NP_FILE_BACKEND_ATA && f->saves.backend!=NP_FILE_BACKEND_USB)))return "file-storage-backend-unimplemented";
+    if(mmce && f->saves.required!=NP_FILE_DISC_CAPS)return "mmce-file-save-commit-unavailable";
     uint32_t save_backend=selected_save_backend?selected_save_backend:selected_backend;
     if(f->disc.backend!=selected_backend || f->saves.backend!=save_backend)return "file-storage-backend-mismatch";
     if((f->disc.required|f->saves.required)&~NP_FILE_SAVE_CAPS)return "file-storage-capabilities-unavailable";
     return NULL;
 }
+#if NP_MMCE_FILE
+static const char *mmce_locate(NpFileLaunchRequest *r,int initial) {
+    mounted[0]=save_mounted[0]=0;
+    const char *root=np_file_mmce_root(r->disc.device);
+    if(!root || r->saves.device!=r->disc.device)return "mmce-save-slot-mismatch";
+    char path[NP_FILE_PATH_BYTES+8];
+    if(join(path,sizeof(path),root,r->disc_path))return "file-image-path";
+
+    const char *error=volume_check(root,r->disc_volume);
+    if(error)return error;
+    if(!np_file_volume_id_present(r->disc_volume))return "mmce-volume-marker-required";
+    if(np_file_volume_id_present(r->save_volume) && memcmp(r->disc_volume,r->save_volume,16))
+        return "mmce-save-volume-mismatch";
+    memcpy(r->save_volume,r->disc_volume,16);
+    error=inspect(path,r,initial);
+    if(!error)error=volume_check(root,r->disc_volume);
+    if(!error)error=storage_contract(r);
+    if(error)return error;
+
+    strcpy(mounted,root);
+    strcpy(save_mounted,root);
+    error=cards(r);
+    if(error)mounted[0]=save_mounted[0]=0;
+    return error;
+}
+#endif
 static const char *save_discover(const NpFileLaunchRequest *r) {
     save_mounted[0]=0;
     if(!np_file_volume_id_present(r->save_volume)) {
@@ -586,6 +741,12 @@ static const char *reopen_once(NpFileLaunchRequest *r) {
     return error;
 }
 const char *np_file_reopen(NpFileLaunchRequest *r) {
+#if NP_MMCE_FILE
+    if(r->disc.backend==NP_FILE_BACKEND_MMCE) {
+        np_startup_operation("Revalidate MMCE volume, image and cards after POPS reset");
+        return mmce_locate(r,0);
+    }
+#endif
     np_startup_operation("Open selected PS1 image through native mass storage");
     mounted[0]=save_mounted[0]=0;const char *error=NULL;
     for(unsigned attempt=0;attempt<50;++attempt) {
@@ -602,7 +763,10 @@ const char *np_file_reopen(NpFileLaunchRequest *r) {
     return error;
 }
 static uint32_t backend_number(const char *name) {
-    return !strcmp(name,"ata")?NP_FILE_BACKEND_ATA:!strcmp(name,"usb")?NP_FILE_BACKEND_USB:0;
+    if(!strcmp(name,"ata"))return NP_FILE_BACKEND_ATA;
+    if(!strcmp(name,"usb"))return NP_FILE_BACKEND_USB;
+    if(NP_MMCE_FILE && !strcmp(name,"mmce"))return NP_FILE_BACKEND_MMCE;
+    return 0;
 }
 static int device_number(const char *number,uint32_t *out) {
     if((number[0]!='0' && number[0]!='1') || number[1])return 0;
@@ -623,12 +787,13 @@ const char *np_file_prepare(int argc,char **argv,NpFileLaunchRequest *r) {
     disc_set_path[0]=0;
 #endif
     np_file_probe_only=0;mounted[0]=save_mounted[0]=0;
+    mmce_save_states=0;
     np_file_launch_init(r);selected_backend=NP_FILE_BACKEND_ATA;selected_save_backend=0;
     cue_layout_measured=0;
     const char *selected=NULL,*request_path=NULL,*save_root=NULL;
     char resolved_selected[NP_FILE_PATH_BYTES+8];
     int overrides=0,backend_seen=0,device_seen=0,save_backend_seen=0,save_device_seen=0;
-    int disc_id_seen=0,save_id_seen=0,card_seen[2]={0};
+    int disc_id_seen=0,save_id_seen=0,card_seen[2]={0},mmce_readonly=0;
     for(int i=1;i<argc;++i) {
         if(!strcmp(argv[i],"--file") && i+1<argc && !selected && !request_path)selected=argv[++i];
 #if NP_CD_SWAP
@@ -640,6 +805,12 @@ const char *np_file_prepare(int argc,char **argv,NpFileLaunchRequest *r) {
 #endif
         else if(!strcmp(argv[i],"--file-request") && i+1<argc && !selected && !request_path)request_path=argv[++i];
         else if(!strcmp(argv[i],"--probe-synthetic"))np_file_probe_only=1;
+#if NP_MMCE_FILE
+        else if(!strcmp(argv[i],"--mmce-readonly") && !mmce_readonly)mmce_readonly=1;
+#if NP_STATE_MENU
+        else if(!strcmp(argv[i],"--mmce-save-states") && !mmce_save_states)mmce_save_states=1;
+#endif
+#endif
 #if NP_MMCE_READONLY
         else if(!strcmp(argv[i],"--mmce-card0-readonly") && card0_source == CARD0_FILE)card0_source=CARD0_MMCE;
         else if(!strcmp(argv[i],"--physical-card0-readonly") && card0_source == CARD0_FILE)card0_source=CARD0_PHYSICAL;
@@ -660,7 +831,7 @@ const char *np_file_prepare(int argc,char **argv,NpFileLaunchRequest *r) {
         } else if(!strcmp(argv[i],"--save-device") && i+1<argc && !save_device_seen) {
             save_device_seen=1;overrides=1;if(!device_number(argv[++i],&r->saves.device))return "file-endpoint-device";
         } else if(!strcmp(argv[i],"--save-volume") && i+1<argc && !save_root) {
-            save_root=argv[++i];overrides=1;if(!root_valid(save_root))return "file-volume-root";
+            save_root=argv[++i];overrides=1;
         } else if(!strcmp(argv[i],"--volume-id") && i+1<argc && !disc_id_seen) {
             disc_id_seen=1;overrides=1;if(!np_file_volume_id_parse(argv[++i],r->disc_volume))return "file-volume-id-format";
         } else if(!strcmp(argv[i],"--save-volume-id") && i+1<argc && !save_id_seen) {
@@ -703,7 +874,27 @@ const char *np_file_prepare(int argc,char **argv,NpFileLaunchRequest *r) {
     }
     r->disc.backend=selected_backend;r->saves.backend=selected_save_backend?selected_save_backend:selected_backend;
     if(!save_device_seen && r->saves.backend==r->disc.backend)r->saves.device=r->disc.device;
+    selected_device=r->disc.device;
     if((!selected && !request_path) || (request_path && overrides))return "file-launch-arguments";
+#if NP_MMCE_FILE
+    if(r->disc.backend==NP_FILE_BACKEND_MMCE) {
+        if(!selected || !device_seen)return "mmce-explicit-device-required";
+        const char *root=np_file_mmce_root(r->disc.device);
+        if(!root || strncmp(selected,root,6) || !np_file_image_path_valid(selected+6,sizeof(r->disc_path)))
+            return "mmce-disc-path-slot-mismatch";
+        if(r->saves.backend!=NP_FILE_BACKEND_MMCE || r->saves.device!=r->disc.device ||
+           (save_root && strcmp(save_root,root)))return "mmce-save-slot-mismatch";
+#if NP_MMCE_READONLY
+        if(card0_source!=CARD0_FILE)return "mmce-streaming-requires-file-cards";
+#endif
+        if(np_file_disc_set_selected())return "mmce-disc-set-unavailable";
+        if(!mmce_readonly)return "mmce-file-save-commit-unavailable";
+        r->saves.required=NP_FILE_DISC_CAPS;
+        strcpy(r->disc_path,selected+6);
+    } else
+#endif
+    if(mmce_readonly || mmce_save_states || r->saves.backend==NP_FILE_BACKEND_MMCE || (save_root && !root_valid(save_root)))
+        return "file-volume-root";
 #if NP_MMCE_READONLY
     if (card0_source != CARD0_FILE && (request_path || np_file_probe_only || np_file_disc_set_selected() || card_seen[0]))
         return "card-snapshot-conflicting-options";
@@ -715,6 +906,13 @@ const char *np_file_prepare(int argc,char **argv,NpFileLaunchRequest *r) {
     np_startup_done();
     if(np_file_storage_init(1))return "file-storage-init";
     np_startup_begin(6,"Locate VCD, validate identity and memory cards");
+#if NP_MMCE_FILE
+    if(r->disc.backend==NP_FILE_BACKEND_MMCE) {
+        const char *error=mmce_locate(r,1);
+        if(!error)np_startup_done();
+        return error;
+    }
+#endif
     if(request_path) {
         int fd=fileXioOpen(request_path,FIO_O_RDONLY,0);if(fd<0)return "file-request-open";
         unsigned char extra;int e=read_all(fd,r,sizeof(*r));
@@ -763,11 +961,18 @@ int np_file_read_asset(const NpFileLaunchRequest *r,const char *name,void *targe
     if(np_file_runtime_path(r,name,path,sizeof(path))){np_startup_error("asset-path");return -1;}
     np_startup_operationf("Check asset size: %s",name);
     np_startup_context("%s",path);
-    int status=fileXioGetStat(path,&st);
-    if(status<0){np_startup_context("%s stat=%d",path,status);np_startup_error("asset-stat");return -1;}
-    if(st.hisize || st.size!=bytes){np_startup_context("%s size=%u:%u expected=%u",name,(unsigned)st.hisize,(unsigned)st.size,bytes);np_startup_error("asset-size");return -1;}
-    np_startup_done();np_startup_operationf("Open asset: %s",name);
-    int fd=fileXioOpen(path,FIO_O_RDONLY,0);
+    int fd;
+    if(NP_MMCE_FILE && r->disc.backend==NP_FILE_BACKEND_MMCE) {
+        uint32_t size;
+        fd=mmce_open_sized(path,&size);
+        if(fd>=0 && size!=bytes){fileXioClose(fd);np_startup_error("asset-size");return -1;}
+    } else {
+        int status=fileXioGetStat(path,&st);
+        if(status<0){np_startup_context("%s stat=%d",path,status);np_startup_error("asset-stat");return -1;}
+        if(st.hisize || st.size!=bytes){np_startup_context("%s size=%u:%u expected=%u",name,(unsigned)st.hisize,(unsigned)st.size,bytes);np_startup_error("asset-size");return -1;}
+        np_startup_done();np_startup_operationf("Open asset: %s",name);
+        fd=fileXioOpen(path,FIO_O_RDONLY,0);
+    }
     if(fd<0){np_startup_context("%s open=%d",path,fd);np_startup_error("asset-open");return -1;}
     np_startup_done();np_startup_operationf("Read asset: %s",name);
     unsigned done=0;int result=0;
@@ -789,10 +994,6 @@ int np_file_read_asset(const NpFileLaunchRequest *r,const char *name,void *targe
     return 0;
 }
 #if NP_MMCE_READONLY
-/* MMCEMAN devctl commands from mmce_cmds.h. The PS2-mode interface is used
- * only before selection and to verify the return to PS2 mode. */
-enum { MMCEMAN_PING = 1, MMCEMAN_SET_GAME_ID = 8 };
-
 static const char *read_card_snapshot(void)
 {
     np_startup_operation("Read and validate the selected 128 KiB PS1 card");
@@ -846,7 +1047,7 @@ static int restore_mmce_ps2_mode(const char *slot)
     fileXioDevctl(NP_MMCE_CARD_DEVICE, NP_MMCE_CARD_RESET, NULL, 0, NULL, 0);
     for (unsigned attempt = 0; attempt < 8; ++attempt) {
         usleep(250000);
-        if (fileXioDevctl(slot, MMCEMAN_PING, NULL, 0, NULL, 0) >= 0) {
+        if (fileXioDevctl(slot, NP_MMCEMAN_PING, NULL, 0, NULL, 0) >= 0) {
             storage_trace("PSXCORE MMCE adapter restored to PS2 mode\n");
             return 0;
         }
@@ -860,7 +1061,7 @@ static const char *capture_mmce_snapshot(void)
         return "mmce-snapshot-module-load";
     const char *slot = "mmce1:";
     np_startup_operation("Select the PS1 Game ID on physical card slot 2");
-    if (fileXioDevctl(slot, MMCEMAN_PING, NULL, 0, NULL, 0) < 0) {
+    if (fileXioDevctl(slot, NP_MMCEMAN_PING, NULL, 0, NULL, 0) < 0) {
         /* A previous writable session may have left the adapter in PS1 mode. */
         if (fileXioDevctl(NP_MMCE_CARD_DEVICE, NP_MMCE_CARD_PING, NULL, 0, NULL, 0) < 0 ||
             restore_mmce_ps2_mode(slot) < 0)
@@ -873,7 +1074,7 @@ static const char *capture_mmce_snapshot(void)
     np_startup_context("%s, physical slot 2", mmce_game_id);
     storage_trace("PSXCORE MMCE select game=%s physical-slot=2\n", mmce_game_id);
 
-    int selected = fileXioDevctl(slot, MMCEMAN_SET_GAME_ID, mmce_game_id, sizeof(mmce_game_id), NULL, 0);
+    int selected = fileXioDevctl(slot, NP_MMCEMAN_SET_GAME_ID, mmce_game_id, sizeof(mmce_game_id), NULL, 0);
     const char *error = "mmce-snapshot-game-id";
     if (selected == 0) {
         /* Selection is asynchronous and the firmware briefly disconnects. */
@@ -985,7 +1186,8 @@ static int hash_cue_state_image(const char *path,const NpFileLaunchRequest *requ
     static const NpCueIo io={cue_open_backing,cue_close_backing,cue_seek_backing,cue_read_backing};
     NpCue *cue=malloc(sizeof(*cue));
     if(!cue)return 0;
-    const char *error=np_cue_open(cue,path,&io,(void *)request);
+    int mmce=NP_MMCE_FILE && request->disc.backend==NP_FILE_BACKEND_MMCE;
+    const char *error=np_cue_open_with_size_check(cue,path,&io,(void *)request,mmce?mmce_cue_size:NULL);
     int matched=0;
     if(!error) {
         matched=cue->image_bytes==request->image_bytes &&
@@ -1007,7 +1209,7 @@ int np_file_state_menu_identity(const NpFileLaunchRequest *r,NpStateMenuIdentity
 #if !NP_STATE_MENU_MULTI_DISC
     if(np_file_disc_set_selected())return 0;
 #endif
-    if(np_file_probe_only || !mounted[0] || !save_mounted[0] ||
+    if(np_file_probe_only || (r->disc.backend==NP_FILE_BACKEND_MMCE && !mmce_save_states) || !mounted[0] || !save_mounted[0] ||
        r->image_bytes<NP_FILE_HEADER_HASH_BYTES || r->image_bytes>UINT32_MAX)return 0;
     NpSha256 hash;
     np_sha256_init(&hash);
@@ -1185,6 +1387,10 @@ const char *np_file_bridge_start(const NpFileLaunchRequest *r) {
 #if NP_STATE_PROBE
     state_probe_bind_disc(r);
 #endif
+    if(NP_MMCE_FILE && r->disc.backend==NP_FILE_BACKEND_MMCE) {
+        storage_trace("PSXCORE file-saves=read-only reason=mmce-file-save-commit-unavailable\n");
+        return NULL;
+    }
     uint32_t state[4];
     np_startup_operation("Check bridge save flush and readiness");
     if(fileXioDevctl("pfs1:",NP_FILE_CTL_FLUSH,NULL,0,NULL,0)<0 ||

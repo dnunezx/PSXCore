@@ -6,6 +6,7 @@
 #include "irx_imports.h"
 #endif
 #include "psxcore_file.h"
+#include "psxcore_hash.h"
 #include "psxcore_cue.h"
 #include "native.h"
 #include "worker.h"
@@ -35,6 +36,7 @@ static unsigned char disc_volume[16],save_volume[16];
 static char expected_save_driver[8];static unsigned expected_save_device;
 static int lock=-1;
 static unsigned writers,flushes,replacements;
+static int mmce_storage;
 /* A failed save write/close cannot later become a successful replacement. */
 static int save_failed;
 #if NP_MMCE_READONLY
@@ -138,6 +140,7 @@ static void storage_event(int mounted){if(!mounted)removed=1;}
  * metadata, never mass enumeration or the first physical drive. */
 static int connected(void) {
     if(removed)return 0;
+    if(mmce_storage)return 1;
     struct block_device *list[20]={0};
     bdm_get_bd(list,20);
     for(unsigned unit=0;unit<2;++unit) {
@@ -157,10 +160,37 @@ static int enter(void) {
     return 0;
 }
 static int leave(int result){SignalSema(lock);return result;}
+static int backing_read(int fd,void *buffer,int bytes) {
+    if(!bytes)return 0;
+    int result=iomanX_read(fd,buffer,bytes);
+    if(mmce_storage && result<0)removed=1;
+    return result;
+}
+static int backing_close(int fd) {
+    int result=iomanX_close(fd);
+    if(mmce_storage && result<0)removed=1;
+    return result;
+}
+static int mmce_open_sized(const char *path,uint32_t *bytes) {
+    int fd=iomanX_open(path,FIO_O_RDONLY,0);
+    if(fd<0)return fd;
+    s64 size=iomanX_lseek64(fd,0,2);
+    if(size<=0 || size>INT32_MAX || iomanX_lseek64(fd,0,0)!=0) {
+        backing_close(fd);
+        return -EIO;
+    }
+    *bytes=(uint32_t)size;
+    return fd;
+}
 #if NP_STATE_MENU
 static int state_writer=-1;
 enum { LEGACY_STATE_PAIRS=8, STATE_PATHS=LEGACY_STATE_PAIRS+2*NP_FILE_STATE_SLOTS };
 static char state_paths[STATE_PATHS][88];
+static char mmce_state_target[sizeof(state_paths[0])];
+static NpSha256 mmce_state_hash;
+static uint32_t mmce_state_bytes;
+static int mmce_state_write_failed;
+static int marker_matches(const char *selected,const unsigned char expected[16]);
 
 static int state_slot(unsigned unit,const char *name) {
     if(unit!=1 || !name)return -1;
@@ -214,6 +244,58 @@ static int state_committed(int fd) {
     if(position!=0)return position<0?(int)position:-EIO;
     return commit==NP_FILE_STATE_COMMIT?0:-EINVAL;
 }
+
+static int same_state_filename(const char *left,const char *right) {
+    for(;;++left,++right) {
+        unsigned a=(unsigned char)*left,b=(unsigned char)*right;
+        if(a>='A' && a<='Z')a+='a'-'A';
+        if(b>='A' && b<='Z')b+='a'-'A';
+        if(a!=b)return 0;
+        if(!a)return 1;
+    }
+}
+
+/* MMCEMAN reports a generic open failure. Only a complete directory read can
+ * distinguish an absent generation from a file we should leave intact. */
+static int mmce_state_present(const char *target) {
+    char folder[sizeof("mmce0:/POPS")];
+    memcpy(folder,save_root,6);memcpy(folder+6,"/POPS",sizeof("/POPS"));
+    const char *name=target+sizeof(folder);
+    int fd=iomanX_dopen(folder);
+    if(fd<0)return fd;
+    iox_dirent_t entry;
+    int result;
+    while((result=iomanX_dread(fd,&entry))>0) {
+        if(!memchr(entry.name,0,sizeof(entry.name))) {result=-EIO;break;}
+        if(same_state_filename(name,entry.name))break;
+    }
+    int closed=backing_close(fd);
+    return closed<0?closed:result;
+}
+
+static int verify_mmce_state_write(void) {
+    if(mmce_state_write_failed || removed)return -EIO;
+    uint32_t size;
+    int fd=mmce_open_sized(mmce_state_target,&size);
+    if(fd<0)return fd;
+    int result=size==mmce_state_bytes?state_committed(fd):-EIO;
+    NpSha256 observed;
+    np_sha256_init(&observed);
+    _Alignas(16) unsigned char chunk[4096];
+    for(uint32_t remaining=size;!result && remaining;) {
+        unsigned count=remaining<sizeof(chunk)?remaining:sizeof(chunk);
+        int read=backing_read(fd,chunk,(int)count);
+        if(read!=(int)count){result=-EIO;break;}
+        np_sha256_update(&observed,chunk,count);
+        remaining-=count;
+    }
+    int closed=backing_close(fd);
+    if(result || closed<0)return -EIO;
+    unsigned char expected[32],actual[32];
+    np_sha256_final(&mmce_state_hash,expected);
+    np_sha256_final(&observed,actual);
+    return memcmp(expected,actual,sizeof(expected))?-EIO:0;
+}
 #endif
 static int path(unsigned unit,const char *name,char out[NP_FILE_PATH_BYTES+8]) {
 #if NP_STATE_MENU
@@ -252,6 +334,7 @@ static int missing(int error){return error==-ENOENT || error==-4; /* FatFs FR_NO
 /* f_close synchronizes modified file metadata. BDM flush callbacks return void;
  * completion does not prove device error reporting or power-loss durability. */
 static int flush(void) {
+    if(mmce_storage)return -EROFS;
     struct block_device *drive=bindings[1].drive;
     if(writers || save_failed || !connected() || !drive->flush)return -EIO;
     drive->flush(drive);
@@ -333,6 +416,9 @@ static int execute_bridge_open(iop_file_t *f,const char *name,int flags,int mode
         if(e)return e;
     }
     int writing=(flags&FIO_O_RDWR)!=FIO_O_RDONLY;
+#if NP_STATE_MENU
+    const int slot=state_slot(f->unit,name);
+#endif
     int canonical=f->unit==1 && (!strcmp(name,"/ps1emu/card0") || !strcmp(name,"/ps1emu/card1"));
     if(canonical && flags==FIO_O_RDWR) {
         writing=0;flags=FIO_O_RDONLY;
@@ -343,13 +429,21 @@ static int execute_bridge_open(iop_file_t *f,const char *name,int flags,int mode
         int backup_flags=FIO_O_WRONLY|FIO_O_CREAT|FIO_O_TRUNC;
         if(f->unit!=1 || (
 #if NP_STATE_MENU
-           state_slot(f->unit,name)<LEGACY_STATE_PAIRS &&
+           slot<LEGACY_STATE_PAIRS &&
 #endif
            strcmp(name,"/ps1emu/card0.bak") && strcmp(name,"/ps1emu/card1.bak")) ||
            (flags!=backup_flags && flags!=(FIO_O_RDWR|FIO_O_CREAT|FIO_O_TRUNC)))return -EROFS;
         flags=backup_flags;
     } else if(flags!=FIO_O_RDONLY)return -EROFS;
     e=enter();if(e)return e;
+    if(writing && mmce_storage) {
+#if NP_STATE_MENU
+        if(slot<LEGACY_STATE_PAIRS)return leave(-EROFS);
+        if(marker_matches(save_root,save_volume))return leave(-ENODEV);
+#else
+        return leave(-EROFS);
+#endif
+    }
     if(writing && save_failed)return leave(-EIO);
     if(writing && writers)return leave(-EBUSY);
 #if NP_MMCE_READONLY
@@ -363,10 +457,17 @@ static int execute_bridge_open(iop_file_t *f,const char *name,int flags,int mode
 #endif
     if(f->unit==0 && cue_image)return leave(open_cue_handle(f));
     int fd=iomanX_open(target,flags,mode);
+    if(fd<0 && mmce_storage && f->unit==0)removed=1;
+#if NP_STATE_MENU
+    if(fd<0 && mmce_storage && !writing && slot>=0 && !missing(fd)) {
+        int found=mmce_state_present(target);
+        if(!found)fd=-ENOENT;
+    }
+#endif
     if(fd>=0) {
         if(fd>INT_MAX/2-1){iomanX_close(fd);return leave(-EOVERFLOW);}
 #if NP_STATE_MENU
-        if(!writing && state_slot(f->unit,name)>=LEGACY_STATE_PAIRS) {
+        if(!writing && slot>=LEGACY_STATE_PAIRS) {
             e=state_committed(fd);
             if(e<0){iomanX_close(fd);return leave(e);}
         }
@@ -387,7 +488,15 @@ static int execute_bridge_open(iop_file_t *f,const char *name,int flags,int mode
         if(f->unit==0 && !strcmp(bindings[0].driver,"usb"))disc_read_open(fd);
         if(writing)++writers;
 #if NP_STATE_MENU
-        if(writing && state_slot(f->unit,name)>=0)state_writer=fd;
+        if(writing && slot>=0) {
+            state_writer=fd;
+            if(mmce_storage) {
+                strcpy(mmce_state_target,target);
+                np_sha256_init(&mmce_state_hash);
+                mmce_state_bytes=0;
+                mmce_state_write_failed=0;
+            }
+        }
 #endif
     }
     return leave(fd<0?fd:0);
@@ -414,13 +523,14 @@ static int execute_bridge_close(iop_file_t *f) {
     int state_write=writing && backing_fd(f)==state_writer;
 #endif
     DiscReadState *state=disc_read_state(backing_fd(f));
-    int result=iomanX_close(backing_fd(f));
+    int result=backing_close(backing_fd(f));
     if(state)state->used=0;
     f->privdata=NULL;
     if(writing && writers)--writers;
 #if NP_STATE_MENU
     if(state_write) {
         state_writer=-1;
+        if(mmce_storage)return leave(result<0?result:verify_mmce_state_write());
         return leave(result<0?result:flush());
     }
 #endif
@@ -447,16 +557,41 @@ static int execute_bridge_read(iop_file_t *f,void *p,int n) {
         if(result>0)*position+=(uint32_t)result;
         return leave(result<0 ? -EIO : result);
     }
+    /* The state loader checks for trailing data with a one-byte read. Some
+     * adapters report a protocol error if asked to read at EOF. */
+    if(mmce_storage && f->unit==1 && n==1) {
+        int fd=backing_fd(f);
+        s64 position=iomanX_lseek64(fd,0,1);
+        if(position<0)return leave(-EIO);
+        s64 end=iomanX_lseek64(fd,0,2);
+        if(end<0)return leave(-EIO);
+        if(position==end)return leave(0);
+        if(iomanX_lseek64(fd,position,0)!=position)return leave(-EIO);
+        if(position>end)return leave(0);
+    }
     DiscReadState *state=f->unit==0?disc_read_state(backing_fd(f)):NULL;
-    int result=state?np_disc_tail_read(&state->tail,backing_fd(f),p,n,iomanX_read):
-        iomanX_read(backing_fd(f),p,n);
+    int result=state?np_disc_tail_read(&state->tail,backing_fd(f),p,n,backing_read):
+        backing_read(backing_fd(f),p,n);
     return leave(result);
 }
 static int execute_bridge_write(iop_file_t *f,void *p,int n) {
     if(f->unit!=1 || !writable_handle(f) || n<0)return -EROFS;
+#if NP_STATE_MENU
+    if(mmce_storage && backing_fd(f)!=state_writer)return -EROFS;
+#else
+    if(mmce_storage)return -EROFS;
+#endif
     int e=enter();if(e)return e;
     if(save_failed)return leave(-EIO);
     int result=iomanX_write(backing_fd(f),p,n);
+#if NP_STATE_MENU
+    if(mmce_storage) {
+        if(result==n && (uint32_t)n<=UINT32_MAX-mmce_state_bytes) {
+            np_sha256_update(&mmce_state_hash,p,(unsigned)n);
+            mmce_state_bytes+=(uint32_t)n;
+        } else mmce_state_write_failed=1;
+    }
+#endif
     if(result!=n
 #if NP_STATE_MENU
        && backing_fd(f)!=state_writer
@@ -500,6 +635,7 @@ static s64 execute_bridge_seek64(iop_file_t *f,s64 offset,int whence) {
             backing_offset=logical+offset;backing_whence=0;
         }
         result=iomanX_lseek64(backing_fd(f),backing_offset,backing_whence);
+        if(mmce_storage && result<0)removed=1;
         if(state && result>=0 && (uint64_t)result<=UINT32_MAX)
             np_disc_tail_position(&state->tail,(uint32_t)result);
         else if(state && result>=0)state->tail.valid=0;
@@ -553,12 +689,30 @@ static int execute_bridge_stat(iop_file_t *f,const char *name,iox_stat_t *st) {
     if(e)return e;
     e=enter();if(e)return e;
     iox_stat_t result;memset(&result,0,sizeof(result));
-    e=iomanX_getstat(target,&result);
-    if(e>=0 && directory && !FIO_S_ISDIR(result.mode))e=-ENOTDIR;
-    if(e>=0 && f->unit==0 && cue_image) {
-        if(!cue_verified)return leave(-EIO);
-        result.size=cue_image->image_bytes;
-        result.hisize=0;
+    if(mmce_storage) {
+        if(directory) {
+            int fd=iomanX_dopen(target);
+            e=fd<0?fd:backing_close(fd);
+            result.mode=FIO_S_IFDIR | FIO_S_IRUSR;
+        } else if(f->unit==0 && cue_image) {
+            if(!cue_verified)return leave(-EIO);
+            result.mode=FIO_S_IFREG | FIO_S_IRUSR;
+            result.size=cue_image->image_bytes;
+        } else {
+            uint32_t bytes;
+            int fd=mmce_open_sized(target,&bytes);
+            e=fd<0?fd:backing_close(fd);
+            result.mode=FIO_S_IFREG | FIO_S_IRUSR;
+            if(e>=0)result.size=bytes;
+        }
+    } else {
+        e=iomanX_getstat(target,&result);
+        if(e>=0 && directory && !FIO_S_ISDIR(result.mode))e=-ENOTDIR;
+        if(e>=0 && f->unit==0 && cue_image) {
+            if(!cue_verified)return leave(-EIO);
+            result.size=cue_image->image_bytes;
+            result.hisize=0;
+        }
     }
     if(e>=0)memcpy(st,&result,sizeof(result));
     return leave(e);
@@ -612,6 +766,7 @@ static int replace_physical_card(void)
 }
 #endif
 static int execute_bridge_rename(iop_file_t *f,const char *old,const char *newname) {
+    if(mmce_storage)return -EROFS;
     char source[NP_FILE_PATH_BYTES+8],target[NP_FILE_PATH_BYTES+8],previous[NP_FILE_PATH_BYTES+16];
 #if NP_MMCE_READONLY
     if (snapshot_path(f->unit, newname) || snapshot_backup(f->unit, old)) {
@@ -658,6 +813,7 @@ static int execute_bridge_devctl(iop_file_t *f,const char *name,int cmd,void *ar
 #endif
 #if NP_IGR_DISPLAY_MENU
     if((unsigned)cmd>=NP_FILE_CTL_DISPLAY_LOAD && (unsigned)cmd<=NP_FILE_CTL_DISPLAY_USE_LIBRARY) {
+        if(mmce_storage && (unsigned)cmd!=NP_FILE_CTL_DISPLAY_LOAD)return -EROFS;
         if(f->unit!=1 || !name || *name)return -EINVAL;
         return display_profile((unsigned)cmd,arg,arglen,buffer,size);
     }
@@ -690,7 +846,7 @@ static int execute_bridge_devctl(iop_file_t *f,const char *name,int cmd,void *ar
     if((unsigned)cmd==NP_FILE_CTL_FLUSH)return execute_bridge_sync(f,name,0);
     if((unsigned)cmd!=NP_FILE_CTL_STATUS || !buffer || size!=16)return -EINVAL;
     int e=enter();if(e)return e;
-    uint32_t status[4]={save_failed?0u:1u,writers,flushes,replacements};memcpy(buffer,status,sizeof(status));
+    uint32_t status[4]={(save_failed || mmce_storage)?0u:1u,writers,flushes,replacements};memcpy(buffer,status,sizeof(status));
     return leave(0);
 }
 /* Native IOMAN remains responsible for IOPCD's imports. Queue both published
@@ -816,6 +972,14 @@ static int bind_path(const char *target,const char *expected_driver,unsigned exp
 }
 static int cue_open_backing(void *context,const char *path,uint32_t *bytes)
 {
+    if(mmce_storage) {
+        int fd=mmce_open_sized(path,bytes);
+        if(fd<0) {
+            printf("PSXCORE MMCE CUE backing open failed: %s (%d)\n",path,fd);
+            removed=1;
+        }
+        return fd;
+    }
     const DiskBinding *expected=context;
     iox_stat_t st;
     if(iomanX_getstat(path,&st)<0 || !FIO_S_ISREG(st.mode) || st.hisize || !st.size ||
@@ -834,44 +998,63 @@ static int cue_open_backing(void *context,const char *path,uint32_t *bytes)
 static int cue_close_backing(void *context,int fd)
 {
     (void)context;
-    return iomanX_close(fd);
+    return backing_close(fd);
 }
 static int cue_seek_backing(void *context,int fd,uint32_t offset)
 {
     (void)context;
-    return iomanX_lseek64(fd,offset,0)==offset ? 0 : -EIO;
+    if(iomanX_lseek64(fd,offset,0)==offset)return 0;
+    if(mmce_storage)removed=1;
+    return -EIO;
 }
 static int cue_read_backing(void *context,int fd,void *buffer,unsigned bytes)
 {
     (void)context;
-    return iomanX_read(fd,buffer,bytes);
+    return backing_read(fd,buffer,bytes);
+}
+static int mmce_cue_size(void *context,int fd,uint32_t bytes) {
+    (void)context;
+    return iomanX_lseek64(fd,0,2)!=bytes;
 }
 static int marker_matches(const char *selected,const unsigned char expected[16]) {
     if(!np_file_volume_id_present(expected))return 0;
     char target[64];size_t n=strlen(selected);
     memcpy(target,selected,n);memcpy(target+n,NP_FILE_VOLUME_MARKER,sizeof(NP_FILE_VOLUME_MARKER));
-    iox_stat_t st;if(iomanX_getstat(target,&st)<0 || !FIO_S_ISREG(st.mode) || st.hisize || st.size!=sizeof(NpFileVolumeMarker))return -ENODEV;
-    int fd=iomanX_open(target,FIO_O_RDONLY,0);if(fd<0)return fd;
     NpFileVolumeMarker marker;unsigned char actual[16],extra;
+    if(!mmce_storage) {
+        iox_stat_t st;
+        if(iomanX_getstat(target,&st)<0 || !FIO_S_ISREG(st.mode) || st.hisize || st.size!=sizeof(marker))return -ENODEV;
+    }
+    int fd=iomanX_open(target,FIO_O_RDONLY,0);if(fd<0)return fd;
+    if(mmce_storage && (iomanX_lseek64(fd,0,2)!=(s64)sizeof(marker) || iomanX_lseek64(fd,0,0)!=0)) {
+        backing_close(fd);
+        return -ENODEV;
+    }
     int nread=iomanX_read(fd,&marker,sizeof(marker));
-    int trailing=nread==sizeof(marker)?iomanX_read(fd,&extra,1):-1;
-    int closed=iomanX_close(fd);
+    int trailing=!mmce_storage && nread==sizeof(marker)?iomanX_read(fd,&extra,1):0;
+    int closed=backing_close(fd);
     if(nread!=sizeof(marker) || trailing || closed<0 || np_file_volume_marker_check(&marker,sizeof(marker),actual) || memcmp(actual,expected,16))return -ENODEV;
     return 0;
 }
 static int bind_device(const char *expected_driver,unsigned expected_device) {
-    if(marker_matches(root,disc_volume) || marker_matches(save_root,save_volume))return -ENODEV;
+    if(marker_matches(root,disc_volume) || (!mmce_storage && marker_matches(save_root,save_volume)))return -ENODEV;
     char target[NP_FILE_PATH_BYTES+8];size_t rn=strlen(root),dn=strlen(disc);
     memcpy(target,root,rn);memcpy(target+rn,disc,dn+1);
-    int e=bind_path(target,expected_driver,expected_device,&bindings[0]);if(e)return e;
-    if(!strcmp(root,save_root))bindings[1]=bindings[0];
-    else {
+    if(mmce_storage) {
+        int fd=iomanX_open(target,FIO_O_RDONLY,0);
+        if(fd<0)return fd;
+        if(backing_close(fd)<0)return -EIO;
+    } else {
+        int e=bind_path(target,expected_driver,expected_device,&bindings[0]);if(e)return e;
+        if(!strcmp(root,save_root))bindings[1]=bindings[0];
+        else {
 #if NP_MMCE_READONLY
-        e=path(1,snapshot_enabled?"/ps1emu/card1":"/ps1emu/card0",target);if(e)return e;
+            e=path(1,snapshot_enabled?"/ps1emu/card1":"/ps1emu/card0",target);if(e)return e;
 #else
-        e=path(1,"/ps1emu/card0",target);if(e)return e;
+            e=path(1,"/ps1emu/card0",target);if(e)return e;
 #endif
-        e=bind_path(target,expected_save_driver,expected_save_device,&bindings[1]);if(e)return e;
+            e=bind_path(target,expected_save_driver,expected_save_device,&bindings[1]);if(e)return e;
+        }
     }
     if(np_cue_filename(disc)) {
         static const NpCueIo io={cue_open_backing,cue_close_backing,cue_seek_backing,cue_read_backing};
@@ -879,7 +1062,7 @@ static int bind_device(const char *expected_driver,unsigned expected_device) {
         if(!cue_image)return -ENOMEM;
         memcpy(target,root,rn);
         memcpy(target+rn,disc,dn+1);
-        const char *error=np_cue_open(cue_image,target,&io,&bindings[0]);
+        const char *error=np_cue_open_with_size_check(cue_image,target,&io,&bindings[0],mmce_storage?mmce_cue_size:NULL);
         if(error) {
             printf("PSXCORE cue=refused reason=%s\n",error);
             return -EIO;
@@ -892,6 +1075,7 @@ static int bind_device(const char *expected_driver,unsigned expected_device) {
  * Copy/validate the borrowed descriptor and every image before committing.
  * No backing file or save destination is modified. */
 static int register_disc_set(const void *arg,unsigned n) {
+    if(mmce_storage)return -ENOTSUP;
     if(!arg || n!=sizeof(disc_candidate))return -EINVAL;
     int error=enter();if(error)return error;
     if(cue_image || disc_opened || disc_set.count || writers)return leave(-EBUSY);
@@ -923,7 +1107,7 @@ static int register_disc_set(const void *arg,unsigned n) {
     memcpy(&disc_set,&disc_candidate,sizeof(disc_set));return leave(0);
 }
 #endif
-static int root_valid(const char *selected) {
+static int mass_root_valid(const char *selected) {
     return strlen(selected)==6 && !strncmp(selected,"mass",4) && selected[4]>='0' && selected[4]<='9' && selected[5]==':';
 }
 int _start(int argc,char **argv) {
@@ -944,7 +1128,14 @@ int _start(int argc,char **argv) {
 #endif
     if(argc!=12)return MODULE_NO_RESIDENT_END;
     for(unsigned i=1;i<12;++i)if(!argv[i])return MODULE_NO_RESIDENT_END;
-    if(!root_valid(argv[1]) || !root_valid(argv[7]) || strlen(argv[2])>=sizeof(disc) ||
+    mmce_storage=NP_MMCE_FILE && !strcmp(argv[5],"mmce") && !strcmp(argv[8],"mmce");
+    if(mmce_storage) {
+        if(strcmp(argv[6],"0") && strcmp(argv[6],"1"))return MODULE_NO_RESIDENT_END;
+        const char *requested=np_file_mmce_root((unsigned)(argv[6][0]-'0'));
+        if(strcmp(argv[1],requested) || strcmp(argv[7],requested) || strcmp(argv[6],argv[9]) || argc!=12)
+            return MODULE_NO_RESIDENT_END;
+    } else if(!mass_root_valid(argv[1]) || !mass_root_valid(argv[7]))return MODULE_NO_RESIDENT_END;
+    if(strlen(argv[2])>=sizeof(disc) ||
        !np_file_card_path_valid(argv[3]) || !np_file_card_path_valid(argv[4]))return MODULE_NO_RESIDENT_END;
     memcpy(root,argv[1],7);strcpy(disc,argv[2]);strcpy(cards[0],argv[3]);strcpy(cards[1],argv[4]);
     char test[NP_FILE_PATH_BYTES];
@@ -952,11 +1143,11 @@ int _start(int argc,char **argv) {
        np_file_route(1,"/ps1emu/card0",disc,cards,test,sizeof(test)) ||
        np_file_route(1,"/ps1emu/card1",disc,cards,test,sizeof(test)))return MODULE_NO_RESIDENT_END;
     const char *expected_driver=argv[5];
-    if((strcmp(expected_driver,"ata") && strcmp(expected_driver,"usb")) ||
+    if((!mmce_storage && strcmp(expected_driver,"ata") && strcmp(expected_driver,"usb")) ||
        (argv[6][0]!='0' && argv[6][0]!='1') || argv[6][1])return MODULE_NO_RESIDENT_END;
     unsigned expected_device=(unsigned)(argv[6][0]-'0');
     if(!strcmp(expected_driver,"ata") && expected_device)return MODULE_NO_RESIDENT_END;
-    if((strcmp(argv[8],"ata") && strcmp(argv[8],"usb")) ||
+    if((!mmce_storage && strcmp(argv[8],"ata") && strcmp(argv[8],"usb")) ||
        (argv[9][0]!='0' && argv[9][0]!='1') || argv[9][1])return MODULE_NO_RESIDENT_END;
     memcpy(save_root,argv[7],7);strcpy(expected_save_driver,argv[8]);expected_save_device=(unsigned)(argv[9][0]-'0');
 #if NP_MMCE_READONLY
@@ -970,6 +1161,7 @@ int _start(int argc,char **argv) {
     if(strcmp(argv[10],"-") || strcmp(argv[11],"-")) {
         if(!np_file_volume_id_parse(argv[10],disc_volume) || !np_file_volume_id_parse(argv[11],save_volume))return MODULE_NO_RESIDENT_END;
     }
+    if(mmce_storage && !np_file_volume_id_present(disc_volume))return MODULE_NO_RESIDENT_END;
     int same=!strcmp(root,save_root);
     if(same && (strcmp(expected_driver,expected_save_driver) || expected_device!=expected_save_device || memcmp(disc_volume,save_volume,16)))return MODULE_NO_RESIDENT_END;
     if(!same && (!np_file_volume_id_present(disc_volume) || !np_file_volume_id_present(save_volume) || !memcmp(disc_volume,save_volume,16)))return MODULE_NO_RESIDENT_END;
@@ -985,7 +1177,7 @@ int _start(int argc,char **argv) {
     if(np_file_native_register(&device)!=0) {
         return reject_start(1);
     }
-    bdm_RegisterCallback(storage_event);
+    if(!mmce_storage)bdm_RegisterCallback(storage_event);
     printf("PSXCORE file-bridge=ready root=%s disc=%s saves-root=%s card0=%s card1=%s native-ioman=1.4 flush-errors=limited\n",root,disc,save_root,cards[0],cards[1]);
     return MODULE_RESIDENT_END;
 }

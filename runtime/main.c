@@ -1048,6 +1048,10 @@ int main(int argc,char **argv) {
     if(file_launch && np_file_storage_plan(file_request.runtime,&patch_set)) {
         trace("PSXCORE rejected=file-storage-patch-plan\n");goto rejected;
     }
+    if(NP_MMCE_FILE && file_launch && file_request.disc.backend==NP_FILE_BACKEND_MMCE &&
+       np_file_mmce_sio2_plan(file_request.runtime,&patch_set)) {
+        trace("PSXCORE rejected=file-mmce-sio2-patch-plan\n");goto rejected;
+    }
     /* Match POPStarter's USB stack allocation for native IOPCD's RPC thread.
      * The separate filesystem worker does not enlarge this native stack. */
     if(file_launch && file_request.environment==NP_ENV_PS2 &&

@@ -305,7 +305,8 @@ static const char *layout(NpCue *cue, NpSha1 *hash)
     return np_vcd_check(header, sizeof(cue->header), cue->image_bytes, NULL);
 }
 
-const char *np_cue_open(NpCue *cue, const char *path, const NpCueIo *io, void *context)
+const char *np_cue_open_with_size_check(NpCue *cue, const char *path, const NpCueIo *io,
+    void *context, int (*check_size)(void *context, int fd, uint32_t bytes))
 {
     memset(cue, 0, sizeof(*cue));
     cue->fd = -1;
@@ -326,8 +327,8 @@ const char *np_cue_open(NpCue *cue, const char *path, const NpCueIo *io, void *c
         return "cue-open";
     int result = !size || size > NP_CUE_TEXT_LIMIT ? -1 : read_exact(cue, fd, cue->text, size);
     char trailing;
-    if (!result && io->read(context, fd, &trailing, 1) != 0)
-        result = -1;
+    if (!result)
+        result = check_size ? check_size(context, fd, size) : io->read(context, fd, &trailing, 1);
     if (io->close(context, fd) < 0 || result || memchr(cue->text, 0, size))
         return "cue-text";
 
@@ -339,6 +340,11 @@ const char *np_cue_open(NpCue *cue, const char *path, const NpCueIo *io, void *c
         text += 3;
     const char *error = parse(cue, text);
     return error ? error : layout(cue, &hash);
+}
+
+const char *np_cue_open(NpCue *cue, const char *path, const NpCueIo *io, void *context)
+{
+    return np_cue_open_with_size_check(cue, path, io, context, NULL);
 }
 
 int np_cue_close(NpCue *cue)

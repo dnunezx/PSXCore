@@ -109,6 +109,8 @@ NP_CD_RENDEZVOUS ?= 0
 export NP_CD_RENDEZVOUS
 NP_MMCE_READONLY ?= 0
 export NP_MMCE_READONLY
+NP_MMCE_FILE ?= 0
+export NP_MMCE_FILE
 
 .PHONY: all library runtime
 all: library runtime

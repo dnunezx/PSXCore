@@ -3,6 +3,8 @@ I_iomanX_AddDrv
 I_iomanX_DelDrv
 I_iomanX_open
 I_iomanX_close
+I_iomanX_dopen
+I_iomanX_dread
 I_iomanX_read
 I_iomanX_write
 I_iomanX_lseek

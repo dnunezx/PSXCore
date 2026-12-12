@@ -73,6 +73,9 @@ const char *np_file_volume_marker_check(const void *bytes,size_t size,unsigned c
 void np_file_volume_marker_init(NpFileVolumeMarker *marker,const unsigned char id[16]);
 /* A known contract backend may still be unavailable in a particular runtime. */
 const char *np_file_backend_driver(uint32_t backend);
+/* MMCE units are physical memory-card slots, independent of massN mounts. */
+const char *np_file_mmce_root(uint32_t device);
+/* MMCE diagnostics may request read/seek only for their save endpoint. */
 const char *np_file_endpoint_check(const NpFileEndpoint *endpoint,int saves);
 void np_file_launch_init(NpFileLaunchRequest *request);
 const char *np_file_launch_check(const void *bytes,size_t size,NpCompatResult *resolved);

@@ -52,12 +52,17 @@ const char *np_file_backend_driver(uint32_t backend) {
     default:return NULL;
     }
 }
+const char *np_file_mmce_root(uint32_t device) {
+    static const char *const roots[]={"mmce0:","mmce1:"};
+    return device<sizeof(roots)/sizeof(roots[0])?roots[device]:NULL;
+}
 const char *np_file_endpoint_check(const NpFileEndpoint *e,int saves) {
     if(!e || !np_file_backend_driver(e->backend))return "file-endpoint-backend";
     if(e->reserved || (e->required&~NP_FILE_CAP_ALL))return "file-endpoint-reserved";
     if((e->backend==NP_FILE_BACKEND_ATA && e->device) ||
        (e->backend!=NP_FILE_BACKEND_ATA && e->device>1))return "file-endpoint-device";
-    uint32_t needed=saves?NP_FILE_SAVE_CAPS:NP_FILE_DISC_CAPS;
+    int read_only_mmce=e->backend==NP_FILE_BACKEND_MMCE && e->required==NP_FILE_DISC_CAPS;
+    uint32_t needed=saves && !read_only_mmce?NP_FILE_SAVE_CAPS:NP_FILE_DISC_CAPS;
     if((e->required&needed)!=needed)return "file-endpoint-capabilities";
     return NULL;
 }

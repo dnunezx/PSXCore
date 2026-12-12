@@ -4,6 +4,10 @@
 #include "psxcore_file.h"
 #include <string.h>
 
+/* PS2-mode filesystem transport commands shared with MMCEMAN. */
+#define NP_MMCEMAN_PING 1u
+#define NP_MMCEMAN_SET_GAME_ID 8u
+
 /* Experimental physical slot 2 to guest slot 1 snapshot transport. */
 #define NP_MMCE_CARD_DEVICE "psxcard:"
 #define NP_MMCE_CARD_PATH NP_MMCE_CARD_DEVICE "/snapshot"

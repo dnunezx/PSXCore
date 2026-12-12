@@ -4,7 +4,7 @@
 
 PSXCore provides a reusable core for PS2 homebrew projects, with launch interfaces, guarded runtime corrections, **working in-game return**, and **native multi-disc swapping**. Integrate it into your own frontend and build on source you can inspect, modify, and share.
 
-Sony's proprietary POPS runtime is **not included**. Supply the supported, checksum-verified `POPS.ELF` and `IOPRP252.IMG` separately, along with your games in VCD format. PSXCore applies validated changes to the runtime in PS2 memory; supplied firmware and game files remain unchanged.
+Supply the supported, checksum-verified `POPS.ELF` and `IOPRP252.IMG` separately, along with your own VCD or supported BIN/CUE images. PSXCore applies validated changes to the runtime in PS2 memory and leaves the supplied firmware and game files intact.
 
 ## Core features
 
@@ -16,6 +16,7 @@ Sony's proprietary POPS runtime is **not included**. Supply the supported, check
 - **Audio and movies:** SPU and CDDA corrections, reverb processing improvements, and movie-decoding fast paths.
 - **CPU and memory:** guarded memory access, load-delay and scratchpad corrections, cycle accounting, and optional decoded-code validation.
 - **Storage:** FAT32/exFAT USB and internal ATA integration, with storage and launch configuration supplied by the consuming frontend.
+- **MMCE streaming:** the opt-in bootstrap reads single-disc VCD and BIN/CUE images directly from the adapter's SD card. See [MMCE file launches](INTEGRATION.md#mmce-file-launches) for the slot mapping, launch arguments, and save support.
 
 ## How PSXCore works
 

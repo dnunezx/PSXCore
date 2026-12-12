@@ -24,6 +24,29 @@ The bootstrap requires `host:/POPS.ELF`, `host:/IOPRP252.IMG`, and `host:/psxcor
 
 The consuming application owns discovery, storage mounts, artwork, saves, settings, UI, and launch lifecycle. Connecting its dispatcher to PSXCore and supporting additional storage formats remain separate integration work. Submodule inclusion alone does not provide a finished launch path.
 
+## MMCE file launches
+
+Build an MMCE-enabled bootstrap with `NP_MMCE_FILE=1` and a PS2SDK that provides `mmceman.irx` and `sio2man.irx`. To configure the in-game return target, also set `NP_IGR_RETURN=1` and `NP_IGR_RETURN_PATH=mc0:/APP_LUNA/luna.elf` or the matching `mc1:` path. Frontends must provide their own MMCE discovery and pass the launch arguments below.
+
+Set `NP_MMCE_FILE_MODULE` to a pinned MMCEMAN IRX to validate a specific driver revision. This module serves the MMCE file launch during both IOP sessions. Builds with physical save-card support use the SDK MMCEMAN module for that separate mode.
+
+Pass each argument as a separate `argv` element and pass the CUE path, including any spaces, as one value.
+
+```text
+psxcore-runtime-bootstrap.elf --backend mmce --device 0 --file "mmce0:/POPS/rayman/Rayman (USA).cue" --license --mmce-readonly
+```
+
+| `--device` | Path root | Physical memory-card slot |
+| --- | --- | --- |
+| `0` | `mmce0:` | 1 |
+| `1` | `mmce1:` | 2 |
+
+Use `NP_FILE_BACKEND_MMCE` (`4`) and `np_file_mmce_root()` from `psxcore_file.h` when mapping a frontend device to a root. VCD and CUE paths use the same slot as `--device`. BIN paths in a CUE remain relative to that CUE. The bootstrap reads the supported `/POPS/POPS.ELF` and `/POPS/IOPRP252.IMG` from the same SD card. Provision `/POPS/PSXCORE.VOLUME` using `np_file_volume_marker_init()` with a unique, nonzero 16-byte ID. After the POPS reset, PSXCore reloads MMCEMAN, reopens the requested slot, and compares the marker and disc identity before publishing the disc to POPS.
+
+Provide two formatted 128 KiB PS1 memory-card images at `/POPS/ps1emu/card0` and `/POPS/ps1emu/card1`, or pass `--card0` and `--card1` with volume-relative `/POPS/CARDS/*.VMC` paths. `--mmce-readonly` admits a diagnostic session with read-only backing files. Use it for boot, disc I/O, audio, and the return path. Avoid in-game save commands during this check, since the existing POPS save guard can halt the game on a rejected write. Normal writable launch returns `mmce-file-save-commit-unavailable` until a recoverable save transaction is available. Physical card modes return `mmce-streaming-requires-file-cards` in builds with physical card support. This diagnostic is for single-disc launches.
+
+With `NP_STATE_MENU=1`, add `--mmce-save-states` to enable the five **Save State** and **Load State** slots in that session. For this build, run `python3 tools/prepare-mmce-driver.py /path/to/private/mmceman` against a build copy of MMCEMAN `db3e93f0fdbcf882f88da110cbd9b7db188ec17a`, then set `NP_MMCE_FILE_MODULE` to the resulting IRX. The driver must report a failed close as a negative error and directory EOF as zero. The bridge reads back a saved generation and verifies its length, commit footer, and SHA-256 before reporting success. Each slot retains its previous complete generation during an overwrite. Regular in-game virtual memory-card writes still return a write error in this mode.
+
 ## Version-2 native launch
 
 Write exactly `launch\n` to `host:/psxcore-runtime-mode.txt` and exactly one 224-byte `NpLaunchRequest` to `host:/psxcore-launch.bin`. The bootstrap rejects extra bytes, truncated requests, unknown modes, embedded NULs in mode files, and CRLF mode endings. It validates the request and checksum-pinned Sony runtime before resetting the IOP. This HostFS transport is an experimental bootstrap interface; a frontend still needs to supply the files and launch the separate ELF.
