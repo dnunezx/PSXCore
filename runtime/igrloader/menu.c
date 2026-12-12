@@ -2,7 +2,9 @@
  * no GS reset, display-mode change, input polling or independent DMA owner. */
 #include <stdint.h>
 #include <stddef.h>
+#include <string.h>
 #include "menu_art.h"
+#include "menu_gif.h"
 #ifndef NP_MENU_TEST
 #include "igrloader_config.h"
 #endif
@@ -28,8 +30,8 @@ NpStateMenuRequest np_igr_menu_state_request;
 #include "psxcore_file.h"
 #include "menu_slots_art.h"
 void np_menu_preview_invalidate(void);
-int np_menu_preview_prepare(const NpStateSlotPreview *slots,unsigned selection);
-void np_menu_preview_draw(unsigned slot,unsigned x,unsigned y,unsigned width,unsigned height,int large);
+int np_menu_preview_prepare(const NpStateSlotPreview *slots,unsigned selection,int interlaced);
+void np_menu_preview_draw(unsigned slot,unsigned x,unsigned y,unsigned width,unsigned height,int large,int interlaced);
 static const NpStateSlotPreview *state_slots;
 static unsigned overwrite_slot,slot_notice;
 #endif
@@ -367,18 +369,71 @@ static uint32_t np_menu_selection(void) {return *(volatile uint32_t *)0x85a994;}
 #define EDGE RGB(0x29,0x4e,0x7a)
 #define ACCENT RGB(0x33,0xb5,0xe5)
 #define HIGHLIGHT RGB(0x12,0x35,0x5d)
-static uint32_t blend(uint32_t foreground,uint32_t background,unsigned coverage) {
+static float field_scale;
+
+static uint32_t blend(uint32_t foreground,uint32_t background,unsigned coverage,unsigned total) {
     uint32_t color=0x80000000u;
     for(unsigned shift=0;shift<24;shift+=8) {
         unsigned f=(foreground>>shift)&255u,b=(background>>shift)&255u;
-        color|=((f*coverage+b*(3-coverage)+1)/3)<<shift;
+        color|=((f*coverage+b*(total-coverage)+total/2)/total)<<shift;
     }
     return color;
 }
-static void label(int x,int y,uint32_t foreground,uint32_t background,const NpMenuLabel *text) {
+
+/* Use the same solid sprite as the native rectangle, with Y already in GS
+ * raster lines so both fields see the same coverage. */
+static int field_rect(int x,int first,int width,int last,uint32_t color) {
+    if(!np_menu_gif_reserve(4*16))return 0;
+    np_menu_gif_push(0x246,0x00);
+    np_menu_gif_push(color,0x01);
+    np_menu_gif_push(np_menu_gif_xy(x,first),0x05);
+    np_menu_gif_push(np_menu_gif_xy(x+width,last),0x05);
+    return 1;
+}
+
+static void frame(int x,int y,int w,int h,int border,uint32_t edge,uint32_t background) {
+    if(field_scale) {
+        const int first=np_menu_raster_y(y,field_scale)&~1;
+        const int last=(np_menu_raster_y(y+h,field_scale)+1)&~1;
+        if(field_rect(x,first,w,last,edge) &&
+           field_rect(x+border,first+2,w-2*border,last-2,background))return;
+    }
+    np_menu_rect(x,y,w,h,edge);
+    np_menu_rect(x+border,y+border,w-2*border,h-2*border,background);
+}
+
+static int field_label(int x,int y,uint32_t foreground,uint32_t background,const NpMenuLabel *text) {
+    enum { LABEL_RASTER_WIDTH=320, LABEL_RASTER_ROWS=40 };
+    static uint8_t coverage[LABEL_RASTER_WIDTH*LABEL_RASTER_ROWS];
+    const int first=np_menu_raster_y(y,field_scale)&~1;
+    const int last=(np_menu_raster_y(y+text->height,field_scale)+1)&~1;
+    const unsigned width=text->width;
+    if(width>LABEL_RASTER_WIDTH || last-first>LABEL_RASTER_ROWS || !np_menu_gif_room(0))return 0;
+    memset(coverage,0,width*(last-first));
     for(unsigned i=0;i<text->count;++i) {
         const NpMenuRun *r=&text->runs[i];
-        np_menu_rect(x+r->x,y+r->y,r->w,r->h,blend(foreground,background,r->coverage));
+        const int top=np_menu_raster_y(y+r->y,field_scale)-first;
+        const int bottom=np_menu_raster_y(y+r->y+r->h,field_scale)-first;
+        for(int row=top;row<bottom;++row)memset(coverage+row*width+r->x,r->coverage,r->w);
+    }
+    uint32_t palette[7];
+    for(unsigned i=1;i<=6;++i)palette[i]=blend(foreground,background,i,6);
+    for(int row=0;row<last-first;row+=2) {
+        const uint8_t *a=coverage+row*width,*b=a+width;
+        for(unsigned start=0,end;start<width;start=end) {
+            const unsigned level=a[start]+b[start];
+            for(end=start+1;end<width && a[end]+b[end]==level;++end){}
+            if(level && !field_rect(x+start,first+row,end-start,first+row+2,palette[level]))return 0;
+        }
+    }
+    return 1;
+}
+
+static void label(int x,int y,uint32_t foreground,uint32_t background,const NpMenuLabel *text) {
+    if(field_scale && field_label(x,y,foreground,background,text))return;
+    for(unsigned i=0;i<text->count;++i) {
+        const NpMenuRun *r=&text->runs[i];
+        np_menu_rect(x+r->x,y+r->y,r->w,r->h,blend(foreground,background,r->coverage,3));
     }
 }
 static void logo(void) {
@@ -393,14 +448,18 @@ static void logo(void) {
     for(unsigned i=0;i<12;++i) {
         int x=(strokes[i][0]+2)/4,y=(strokes[i][1]+2)/4;
         int right=(strokes[i][2]+2)/4,bottom=(strokes[i][3]+2)/4;
+        if(field_scale) {
+            const int first=np_menu_raster_y(126+y,field_scale)&~1;
+            const int last=(np_menu_raster_y(126+bottom,field_scale)+1)&~1;
+            if(field_rect(231+x,first,right-x,last,RGB(255,255,255)))continue;
+        }
         np_menu_rect(231+x,126+y,right-x,bottom-y,RGB(255,255,255));
     }
 }
 #if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU || NP_HAS_STATE_MENU
 static uint32_t draw_row(int y,int height,const NpMenuLabel *text,const NpMenuLabel *tail,int selected) {
     uint32_t background=selected?HIGHLIGHT:PANEL;
-    np_menu_rect(108,y,424,height,selected?ACCENT:EDGE);
-    np_menu_rect(109,y+1,422,height-2,background);
+    frame(108,y,424,height,1,selected?ACCENT:EDGE,background);
     label(122,y+(height-(int)text->height)/2,selected?INK:MUTED,background,text);
     if(tail)label(518-(int)tail->width,y+(height-(int)tail->height)/2,MUTED,background,tail);
     return background;
@@ -412,8 +471,7 @@ static void menu_row(int y,const NpMenuLabel *text,const NpMenuLabel *tail,int s
 
 static void extended_panel(void) {
     np_menu_rect(64,93,512,269,PANEL);
-    np_menu_rect(65,94,510,267,EDGE);
-    np_menu_rect(67,96,506,263,PANEL);
+    frame(65,94,510,267,2,EDGE,PANEL);
 }
 
 #if NP_IGR_DISPLAY_MENU
@@ -529,7 +587,8 @@ static void draw_slots(unsigned choice) {
     const int saving=choice<LOAD_SLOT_FIRST;
     const unsigned selected=choice-(saving?SAVE_SLOT_FIRST:LOAD_SLOT_FIRST);
     const NpMenuLabel *const title=saving?&np_menu_save_state:&np_menu_load_state;
-    const int previews=np_menu_preview_prepare(state_slots,selected);
+    const int interlaced=field_scale!=0;
+    const int previews=np_menu_preview_prepare(state_slots,selected,interlaced);
     int show_disc=0;
 #if NP_IGR_DISC_MENU
     NpCdSwapMenuState discs;
@@ -541,8 +600,7 @@ static void draw_slots(unsigned choice) {
         const int y=138+(int)slot*39;
         const NpStateSlotPreview *view=&state_slots[slot];
         const uint32_t background=slot==selected?HIGHLIGHT:PANEL;
-        np_menu_rect(91,y,229,36,slot==selected?ACCENT:EDGE);
-        np_menu_rect(92,y+1,227,34,background);
+        frame(91,y,229,36,1,slot==selected?ACCENT:EDGE,background);
         np_menu_rect(101,y+3,40,30,PANEL);
         label(152,y+5,INK,background,slot_names[slot]);
         const NpMenuLabel *status=NULL;
@@ -552,12 +610,11 @@ static void draw_slots(unsigned choice) {
         if(status)label(152,y+19,MUTED,background,status);
         if(show_disc && (view->status==NP_SLOT_READY || view->status==NP_SLOT_LEGACY))
             label(306-(int)disc_names[view->disc]->width,y+5,MUTED,background,disc_names[view->disc]);
-        if(previews && view->status==NP_SLOT_READY)np_menu_preview_draw(slot,101,y+3,40,30,0);
+        if(previews && view->status==NP_SLOT_READY)np_menu_preview_draw(slot,101,y+3,40,30,0,interlaced);
     }
-    np_menu_rect(334,154,218,164,EDGE);
-    np_menu_rect(335,155,216,162,PANEL);
+    frame(334,154,218,164,1,EDGE,PANEL);
     if(previews && state_slots[selected].status==NP_SLOT_READY)
-        np_menu_preview_draw(selected,335,155,216,162,1);
+        np_menu_preview_draw(selected,335,interlaced?156:155,216,interlaced?160:162,1,interlaced);
     const NpMenuLabel *hint=overwrite_slot?&np_slots_overwrite:
         slot_notice==NP_SLOT_RECOVERED?&np_slots_recovered:
         slot_notice==NP_SLOT_WRONG_DISC?&np_slots_wrong_disc:&np_slots_slot_controls;
@@ -633,22 +690,25 @@ static int draw_extended_menu(unsigned choice) {
 #endif
 
 void np_igr_menu_draw(void) {
+#ifndef NP_MENU_TEST
+    const float scale=np_menu_y_scale();
+    /* SMODE2.INT is latched by the native menu's video setup. */
+    field_scale=(MENU_GIF_WORD(0x70003280)&1u) && scale>=0.5f && scale<=2.0f?scale:0;
+#endif
     unsigned choice=np_menu_selection();
 #if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU || NP_HAS_STATE_MENU
     if(draw_extended_menu(choice))return;
     if(choice>=CHANGE_DISC)choice=KEEP_PLAYING;
 #endif
     np_menu_rect(64,94,512,228,PANEL);
-    np_menu_rect(65,95,510,226,EDGE);
-    np_menu_rect(67,97,506,222,PANEL);
+    frame(65,95,510,226,2,EDGE,PANEL);
     logo();
     label(320-(int)np_menu_note.width/2,188,MUTED,PANEL,&np_menu_note);
     for(unsigned i=0;i<2;++i) {
         int x=i?332:104;
         uint32_t background=choice==i?HIGHLIGHT:PANEL;
         const NpMenuLabel *text=i?&np_menu_play:&np_menu_return;
-        np_menu_rect(x,238,204,52,choice==i?ACCENT:EDGE);
-        np_menu_rect(x+2,240,200,48,background);
+        frame(x,238,204,52,2,choice==i?ACCENT:EDGE,background);
         label(x+102-(int)text->width/2,264-(int)text->height/2,
             choice==i?INK:MUTED,background,text);
     }

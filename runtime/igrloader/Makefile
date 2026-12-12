@@ -47,7 +47,7 @@ igrloader_config.h: FORCE
 	printf '#define NP_AUDIO_GAP_DECLICK %s\n' '$(NP_AUDIO_GAP_DECLICK)' >> igrloader_config.tmp
 	if ! cmp -s igrloader_config.tmp $@; then cp igrloader_config.tmp $@; fi
 main.o: igrloader_config.h target.h
-menu.o: menu.c menu_art.h menu_disc_art.h ../cdswap.h igrloader_config.h
+menu.o: menu.c menu_art.h menu_disc_art.h menu_gif.h ../cdswap.h igrloader_config.h
 ifeq ($(NP_IGR_DISPLAY_MENU),1)
 menu.o: menu_display_art.h display.h
 endif
@@ -56,7 +56,7 @@ menu.o: menu_state_art.h ../state_probe.h
 endif
 ifeq ($(NP_STATE_MENU),1)
 menu.o: menu_slots_art.h ../../include/psxcore_file.h
-menu_preview.o: ../state_probe.h ../../include/psxcore_file.h
+menu_preview.o: menu_gif.h ../state_probe.h ../../include/psxcore_file.h
 endif
 display.o menu.o: ../../include/psxcore_display.h
 display.o: display.c display.h
