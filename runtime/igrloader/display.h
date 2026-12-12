@@ -23,6 +23,7 @@ typedef struct {
 } NpDisplayPositionPicture;
 void np_display_capture_position(void);
 int np_display_position_picture(int x,int y,NpDisplayPositionPicture *picture);
-int np_menu_position_draw(const NpDisplayPositionPicture *picture,int x,int y,int width,int height);
+enum { NP_POSITION_VIEW_WIDTH=640, NP_POSITION_VIEW_HEIGHT=448 };
+int np_menu_position_draw(const NpDisplayPositionPicture *picture);
 
 #endif

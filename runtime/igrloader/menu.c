@@ -551,26 +551,18 @@ static void display_panel(const NpMenuLabel *title) {
     label(320-(int)np_menu_display_controls.width/2,343,MUTED,PANEL,&np_menu_display_controls);
 }
 
-static void draw_position_preview(void) {
-    const int x=32,y=24,width=576,height=344;
-    np_menu_rect(0,0,640,448,PANEL);
+static void draw_position_popup(void) {
     NpDisplayPositionPicture picture;
-    if(np_display_position_picture(position_x,position_y,&picture) &&
-       np_menu_position_draw(&picture,x,y,width,height)) {
-        /* These marks stay fixed while the game image is positioned. */
-        for(unsigned i=0;i<4;++i) {
-            const int right=i&1u, bottom=i&2u;
-            const int gx=x+(right?width-2:0),gy=y+(bottom?height-2:0);
-            np_menu_rect(gx-(right?14:0),gy,16,2,ACCENT);
-            np_menu_rect(gx,gy-(bottom?14:0),2,16,ACCENT);
-        }
-    } else label(320-(int)np_position_unavailable.width/2,205,MUTED,PANEL,&np_position_unavailable);
-    frame(115,382,410,50,2,EDGE,PANEL);
-    label(176,391,INK,PANEL,&np_menu_horizontal);
-    position_value(286,391,position_x,1,PANEL);
-    label(342,391,INK,PANEL,&np_menu_vertical);
-    position_value(450,391,position_y,1,PANEL);
-    label(320-(int)np_position_controls.width/2,410,MUTED,PANEL,&np_position_controls);
+    if(!np_display_position_picture(position_x,position_y,&picture) || !np_menu_position_draw(&picture)) {
+        np_menu_rect(0,0,NP_POSITION_VIEW_WIDTH,NP_POSITION_VIEW_HEIGHT,PANEL);
+        label(320-(int)np_position_unavailable.width/2,205,MUTED,PANEL,&np_position_unavailable);
+    }
+    frame(160,366,320,49,2,EDGE,PANEL);
+    label(180,375,INK,PANEL,&np_menu_horizontal);
+    position_value(303,375,position_x,1,PANEL);
+    label(335,375,INK,PANEL,&np_menu_vertical);
+    position_value(460,375,position_y,1,PANEL);
+    label(320-(int)np_position_controls.width/2,394,MUTED,PANEL,&np_position_controls);
 }
 
 static void draw_display(unsigned choice) {
@@ -695,7 +687,7 @@ static int draw_extended_menu(unsigned choice) {
 #if NP_IGR_DISPLAY_MENU
     np_display_prepare_scanlines();
     if(choice==DISPLAY_POSITION_PREVIEW) {
-        draw_position_preview();
+        draw_position_popup();
         return 1;
     }
     if(choice>=DISPLAY_PRESET && choice<=LIBRARY_USE) {
