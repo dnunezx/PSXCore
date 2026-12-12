@@ -3,6 +3,15 @@ EE_BIN = psxcore.elf
 FILE_MODULES = iomanX fileXio ps2dev9 bdm bdmfs_fatfs ata_bd usbd usbmass_bd poweroff psxcore_powerbutton psxcore_nativegate psxcore_filebridge psxcore_iomanx bdma_usb_fs bdma_usb_bd bdma_ata_fs bdma_ata_bd psxcore_massproxy
 NP_MMCE_READONLY ?= 0
 NP_MMCE_FILE ?= 0
+NP_MMCE_VMC_WRITE ?= 0
+ifeq ($(NP_MMCE_VMC_WRITE),1)
+ifneq ($(NP_MMCE_FILE),1)
+$(error NP_MMCE_VMC_WRITE=1 requires NP_MMCE_FILE=1)
+endif
+ifeq ($(strip $(NP_MMCE_FILE_MODULE)),)
+$(error NP_MMCE_VMC_WRITE=1 requires a prepared driver in NP_MMCE_FILE_MODULE)
+endif
+endif
 ifneq ($(filter 1,$(NP_MMCE_READONLY) $(NP_MMCE_FILE)),)
 FILE_MODULES += sio2man
 endif
@@ -51,6 +60,7 @@ EE_OBJS += loaderretire.o gamepatches/rayman2.o
 EE_CFLAGS = -O2 -Wall -Wextra -Werror
 EE_CFLAGS += -DNP_MMCE_READONLY=$(NP_MMCE_READONLY)
 EE_CFLAGS += -DNP_MMCE_FILE=$(NP_MMCE_FILE)
+EE_CFLAGS += -DNP_MMCE_VMC_WRITE=$(NP_MMCE_VMC_WRITE)
 EE_CFLAGS += -DNP_PACKET_FIXED_PADDING=$(NP_PACKET_FIXED_PADDING)
 EE_CFLAGS += -DNP_GTE_MATRIX_MODES=$(NP_GTE_MATRIX_MODES)
 NP_MEMORY_ACCESS_ADAPTER ?= 1

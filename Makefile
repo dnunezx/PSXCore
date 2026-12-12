@@ -111,6 +111,8 @@ NP_MMCE_READONLY ?= 0
 export NP_MMCE_READONLY
 NP_MMCE_FILE ?= 0
 export NP_MMCE_FILE
+NP_MMCE_VMC_WRITE ?= 0
+export NP_MMCE_VMC_WRITE
 
 .PHONY: all library runtime
 all: library runtime

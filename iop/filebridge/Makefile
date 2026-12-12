@@ -42,7 +42,7 @@ $(IOP_OBJS_DIR)boot_sha256.o: ../../src/boot_sha256.c ../../include/psxcore_boot
 $(IOP_OBJS_DIR)bridge.o $(IOP_OBJS_DIR)file.o: ../../include/psxcore_cue.h
 # Recompile this object when switching the optional bridge commands.
 .PHONY: FORCE_BRIDGE
-$(IOP_OBJS_DIR)bridge.o: disc_tail.h display_profile.h ../../include/psxcore_display.h FORCE_BRIDGE
+$(IOP_OBJS_DIR)bridge.o: disc_tail.h display_profile.h mmce_vmc.h ../../include/psxcore_display.h FORCE_BRIDGE
 $(IOP_OBJS_DIR)bridge.o: ../../include/psxcore_mmce.h ../../include/psxcore_boot.h card_commit.h
 $(IOP_OBJS_DIR)card_commit.o: card_commit.h irx_imports.h ../cardread/card_bus.h ../../include/psxcore_mmce.h
 ifeq ($(NP_CD_SWAP),1)

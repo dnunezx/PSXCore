@@ -575,7 +575,11 @@ static const char *cards(const NpFileLaunchRequest *r) {
         if(join(path,sizeof(path),save_mounted,r->cards[i]))return "file-save-path";
         int e=card(path);
         if(e)return absent(e)?"file-save-card-missing":"file-save-card-invalid";
-        if(NP_MMCE_FILE && r->saves.backend==NP_FILE_BACKEND_MMCE)continue;
+        if(NP_MMCE_FILE && r->saves.backend==NP_FILE_BACKEND_MMCE) {
+            if(NP_MMCE_VMC_WRITE && strlen(r->cards[i])+sizeof(".np0.ok")>UINT8_MAX)
+                return "mmce-vmc-path-too-long";
+            continue;
+        }
         static const char *const suffix[]={".bak",".new"};
         for(unsigned j=0;j<2;++j) {
             snprintf(path,sizeof(path),"%s%s%s",save_mounted,r->cards[i],suffix[j]);
@@ -592,7 +596,9 @@ static const char *storage_contract(const NpFileLaunchRequest *r) {
     int mmce=NP_MMCE_FILE && f->disc.backend==NP_FILE_BACKEND_MMCE && f->saves.backend==NP_FILE_BACKEND_MMCE;
     if(!mmce && ((f->disc.backend!=NP_FILE_BACKEND_ATA && f->disc.backend!=NP_FILE_BACKEND_USB) ||
        (f->saves.backend!=NP_FILE_BACKEND_ATA && f->saves.backend!=NP_FILE_BACKEND_USB)))return "file-storage-backend-unimplemented";
-    if(mmce && f->saves.required!=NP_FILE_DISC_CAPS)return "mmce-file-save-commit-unavailable";
+    if(mmce && f->saves.required!=NP_FILE_DISC_CAPS &&
+       (!NP_MMCE_VMC_WRITE || f->saves.required!=NP_FILE_SAVE_CAPS))
+        return "mmce-file-save-commit-unavailable";
     uint32_t save_backend=selected_save_backend?selected_save_backend:selected_backend;
     if(f->disc.backend!=selected_backend || f->saves.backend!=save_backend)return "file-storage-backend-mismatch";
     if((f->disc.required|f->saves.required)&~NP_FILE_SAVE_CAPS)return "file-storage-capabilities-unavailable";
@@ -888,8 +894,8 @@ const char *np_file_prepare(int argc,char **argv,NpFileLaunchRequest *r) {
         if(card0_source!=CARD0_FILE)return "mmce-streaming-requires-file-cards";
 #endif
         if(np_file_disc_set_selected())return "mmce-disc-set-unavailable";
-        if(!mmce_readonly)return "mmce-file-save-commit-unavailable";
-        r->saves.required=NP_FILE_DISC_CAPS;
+        if(!mmce_readonly && !NP_MMCE_VMC_WRITE)return "mmce-file-save-commit-unavailable";
+        r->saves.required=mmce_readonly?NP_FILE_DISC_CAPS:NP_FILE_SAVE_CAPS;
         strcpy(r->disc_path,selected+6);
     } else
 #endif
@@ -1336,16 +1342,21 @@ const char *np_file_bridge_start(const NpFileLaunchRequest *r) {
     const NpFileLaunchRequest *f=r;
     char args[3*NP_FILE_PATH_BYTES+160];unsigned n=0;
     char number[2]={(char)('0'+f->disc.device),0},save_number[2]={(char)('0'+f->saves.device),0},disc_id[33]="-",save_id[33]="-";
+    const char *card_mode=NULL;
+    const char *card_parameter=NULL;
+    if(NP_MMCE_VMC_WRITE && f->saves.backend==NP_FILE_BACKEND_MMCE)
+        card_mode=f->saves.required==NP_FILE_SAVE_CAPS?"mmce-vmc-write":"mmce-vmc-readonly";
+#if NP_MMCE_READONLY
+    else if(card0_source!=CARD0_FILE) {
+        card_mode=card0_source==CARD0_MMCE_WRITE?"card0-mmce-write":
+                  card0_source==CARD0_PHYSICAL_WRITE?"card0-physical-write":"card0-readonly";
+        if(card0_source==CARD0_MMCE_WRITE)card_parameter=mmce_game_id;
+    }
+#endif
     if(np_file_volume_id_present(r->disc_volume))np_file_volume_id_text(r->disc_volume,disc_id);
     if(np_file_volume_id_present(r->save_volume))np_file_volume_id_text(r->save_volume,save_id);
     const char *values[]={mounted,f->disc_path,f->cards[0],f->cards[1],np_file_backend_driver(f->disc.backend),number,
-        save_mounted,np_file_backend_driver(f->saves.backend),save_number,disc_id,save_id,
-#if NP_MMCE_READONLY
-        card0_source == CARD0_MMCE_WRITE ? "card0-mmce-write" :
-            card0_source == CARD0_PHYSICAL_WRITE ? "card0-physical-write" :
-            card0_source != CARD0_FILE ? "card0-readonly" : NULL,
-        card0_source == CARD0_MMCE_WRITE ? mmce_game_id : NULL,
-#endif
+        save_mounted,np_file_backend_driver(f->saves.backend),save_number,disc_id,save_id,card_mode,card_parameter,
     };
     for(unsigned i=0;i<sizeof(values)/sizeof(*values) && values[i];++i){unsigned length=strlen(values[i])+1;if(length>sizeof(args)-n)return "file-bridge-arguments";memcpy(args+n,values[i],length);n+=length;}
     int cue=np_cue_filename(f->disc_path);
@@ -1387,14 +1398,15 @@ const char *np_file_bridge_start(const NpFileLaunchRequest *r) {
 #if NP_STATE_PROBE
     state_probe_bind_disc(r);
 #endif
-    if(NP_MMCE_FILE && r->disc.backend==NP_FILE_BACKEND_MMCE) {
-        storage_trace("PSXCORE file-saves=read-only reason=mmce-file-save-commit-unavailable\n");
+    if(NP_MMCE_FILE && r->disc.backend==NP_FILE_BACKEND_MMCE && r->saves.required==NP_FILE_DISC_CAPS) {
+        storage_trace("PSXCORE file-saves=read-only reason=mmce-readonly\n");
         return NULL;
     }
     uint32_t state[4];
     np_startup_operation("Check bridge save flush and readiness");
     if(fileXioDevctl("pfs1:",NP_FILE_CTL_FLUSH,NULL,0,NULL,0)<0 ||
        fileXioDevctl("pfs1:",NP_FILE_CTL_STATUS,NULL,0,state,sizeof(state))<0 || state[0]!=1 || state[1])return "file-bridge-flush";
-    storage_trace("PSXCORE file-saves=ready mode=sony-shared card0=%s card1=%s flush-callback=completed durability=unverified\n",f->cards[0],f->cards[1]);
+    storage_trace("PSXCORE file-saves=ready mode=%s card0=%s card1=%s durability=unverified\n",
+        f->saves.backend==NP_FILE_BACKEND_MMCE?"mmce-verified-generations":"sony-shared",f->cards[0],f->cards[1]);
     return NULL;
 }
