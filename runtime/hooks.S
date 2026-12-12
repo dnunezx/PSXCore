@@ -1445,7 +1445,7 @@ np_license_adapter:
     jal np_hook_fnv
     nop
     li $t0,0xbe8443cf
-#if NP_STATE_PROBE
+#if NP_STATE_PROBE || NP_STATE_MENU
     beq $v0,$t0,25f
     nop
     li $t0,0x3d2e9ed2 /* Early North American license line used by SLUS-00005. */

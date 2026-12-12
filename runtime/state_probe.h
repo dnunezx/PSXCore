@@ -57,6 +57,8 @@ void np_state_probe_pad_entry(void);
 
 typedef int (*NpStateMenuRequest)(unsigned command);
 int np_state_bench_menu_request(unsigned command);
+typedef void (*NpStateMenuBind)(const unsigned char disc_identity[32],
+    volatile uint32_t *audio_records,volatile uint32_t *dma_raster_cost);
 
 void np_state_cd_assert_irq(unsigned line);
 void np_state_timer_assert_irq(unsigned line);

@@ -961,15 +961,41 @@ int np_file_load_display(NpDisplayProfile *profile) {
 }
 #endif
 
+#if NP_STATE_PROBE || NP_STATE_MENU
+static int state_is_rayman(const NpFileLaunchRequest *request) {
+    static const unsigned char rayman_header_sha1[20]={
+        0x74,0x99,0xdc,0x20,0xef,0x34,0xfd,0xad,0xdd,0xf5,
+        0xa7,0x8a,0xeb,0x56,0x19,0x6d,0xb5,0x10,0xa5,0x78
+    };
+    return request->image_bytes==UINT64_C(618258064) &&
+           !memcmp(request->header_sha1,rayman_header_sha1,sizeof(rayman_header_sha1));
+}
+
+static void state_disc_identity(const NpFileLaunchRequest *request,unsigned char identity[32]) {
+    NpSha256 hash;
+    np_sha256_init(&hash);
+    np_sha256_update(&hash,request->header_sha1,sizeof(request->header_sha1));
+    np_sha256_update(&hash,&request->image_bytes,sizeof(request->image_bytes));
+    np_sha256_final(&hash,identity);
+}
+#endif
+
+#if NP_STATE_MENU
+int np_file_state_menu_identity(const NpFileLaunchRequest *request,unsigned char identity[32]) {
+    /* Match the tested single-disc image independently of its library name. */
+    if(np_file_probe_only || np_file_disc_set_selected() ||
+       request->disc.backend!=NP_FILE_BACKEND_USB || request->saves.backend!=NP_FILE_BACKEND_USB ||
+       strcmp(mounted,"mass0:") || strcmp(save_mounted,mounted) || !state_is_rayman(request))return 0;
+    state_disc_identity(request,identity);
+    return 1;
+}
+#endif
+
 #if NP_STATE_PROBE
 /* Bind this single diagnostic slot to the actual small synthetic VCD. */
 static void state_probe_bind_disc(const NpFileLaunchRequest *request) {
     if(!native_storage || strcmp(mounted,"mass0:") || request->disc.backend!=NP_FILE_BACKEND_USB ||
        request->disc.device)return;
-    static const unsigned char rayman_header_sha1[20]={
-        0x74,0x99,0xdc,0x20,0xef,0x34,0xfd,0xad,0xdd,0xf5,
-        0xa7,0x8a,0xeb,0x56,0x19,0x6d,0xb5,0x10,0xa5,0x78
-    };
     static const unsigned char crash_header_sha1[20]={
         0xd7,0x00,0xa5,0xdd,0xad,0xeb,0x9b,0x56,0xdd,0x7d,
         0x10,0x93,0x8b,0x55,0x1f,0x78,0x18,0x73,0xf4,0x3d
@@ -977,14 +1003,8 @@ static void state_probe_bind_disc(const NpFileLaunchRequest *request) {
     const int crash=!strcmp(request->disc_path,"/POPS/CRASH.VCD") &&
        request->image_bytes==UINT64_C(633132112) &&
        !memcmp(request->header_sha1,crash_header_sha1,sizeof(crash_header_sha1));
-    if(crash || (!strcmp(request->disc_path,"/POPS/RAYMAN.VCD") &&
-       request->image_bytes==UINT64_C(618258064) &&
-       !memcmp(request->header_sha1,rayman_header_sha1,sizeof(rayman_header_sha1)))) {
-        NpSha256 identity;
-        np_sha256_init(&identity);
-        np_sha256_update(&identity,request->header_sha1,sizeof(request->header_sha1));
-        np_sha256_update(&identity,&request->image_bytes,sizeof(request->image_bytes));
-        np_sha256_final(&identity,np_state_file_disc_sha256);
+    if(crash || (!strcmp(request->disc_path,"/POPS/RAYMAN.VCD") && state_is_rayman(request))) {
+        state_disc_identity(request,np_state_file_disc_sha256);
         np_state_file_enabled=2;
         storage_trace("PSXCORE checkpoint-file=play-probe disc-identity=header-and-length\n");
         return;

@@ -6,7 +6,7 @@
 /* Includes file storage, shared runtime adapters and optional diagnostics.
  * Keep bounded headroom beyond the default installer; every entry retains
  * its complete expected bytes and the same transactional apply checks. */
-#if NP_STATE_PROBE && NP_IGR_DISPLAY_MENU
+#if (NP_STATE_PROBE && NP_IGR_DISPLAY_MENU) || NP_STATE_MENU
 /* The checkpoint probe and Display install independent guarded patches. */
 #define NP_PATCH_LIMIT 176u
 #else

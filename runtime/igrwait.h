@@ -116,13 +116,15 @@ static const char *np_runtime_igr_wait_check(const void *image,size_t bytes,
         return "igr-wait-input";
 #if NP_IGR_PROBE
     const uintptr_t low=0xea000,high=0xeb000;
+#elif NP_STATE_MENU
+    const uintptr_t low=0x84000,high=0xe0000;
 #else
     const uintptr_t low=0xf8000,high=0xff000;
 #endif
     if(begin<low || end<=begin || end>high || (begin&15) || (end&3))
         return "igr-wait-resident";
     unsigned words=29;
-#if NP_STATE_PROBE
+#if NP_STATE_PROBE || NP_STATE_MENU
     /* Native nonblocking sector-client status query; it only uses a0/a1/v0/v1. */
     static const uint32_t rpc_status[15]={
         0x8c850000,0x10a00009,0,0x8c830004,0x8ca20018,
@@ -189,7 +191,7 @@ static const char *np_runtime_igr_wait_check(const void *image,size_t bytes,
             address=stubs[n/4][0]+word*4;
             expected=word==0?stubs[n/4][1]:word==1?0x0000000c:word==2?0x03e00008:0;
         }
-#if NP_STATE_PROBE
+#if NP_STATE_PROBE || NP_STATE_MENU
         else if(n>=44) {
             address=checkpoint_helpers[n-44][0];expected=checkpoint_helpers[n-44][1];
         } else if(n>=29) {address=0x230520+(n-29)*4;expected=rpc_status[n-29];}

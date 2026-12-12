@@ -39,12 +39,18 @@ extern char np_cd_order_begin[],np_cd_order_end[];
 #if NP_IGR_WAIT != 0 && NP_IGR_WAIT != 1
 #error "NP_IGR_WAIT must be 0 or 1"
 #endif
-#if NP_IGR_WAIT
+#if NP_IGR_WAIT || NP_STATE_MENU
 #include "igrwait.h"
 #endif
-#if NP_STATE_PROBE
+#if NP_STATE_PROBE || NP_STATE_MENU
 #include "state_probe.h"
+#endif
+#if NP_STATE_PROBE
 extern void np_state_display_vblank(void),np_state_audio_mix_hook(void),np_state_audio_dma_hook(void);
+#endif
+#if NP_STATE_MENU
+extern volatile uint32_t np_audio_records[];
+extern char np_dma_raster_cost[];
 #endif
 #ifndef NP_CD_OBSERVE
 #define NP_CD_OBSERVE 0
@@ -1000,6 +1006,10 @@ int main(int argc,char **argv) {
             file_launch?file_request.cards[0]:"hdd0:__common:/ps1emu/card0",
             file_launch?file_request.cards[1]:"hdd0:__common:/ps1emu/card1");
     }
+#if NP_STATE_MENU
+    unsigned char state_disc[32];
+    const int state_menu=file_launch && native && np_file_state_menu_identity(&file_request,state_disc);
+#endif
     int tekken=!strcmp(mode,"hddlicensetekken\n");
     int hdd=mode[0]=='h',image=mode[0]!='s',probe=!strcmp(mode,"hdddisc\n");
     int verify=!strcmp(mode,"hddverify\n");
@@ -1353,6 +1363,13 @@ int main(int argc,char **argv) {
     trace("PSXCORE igr-wait=available calls=none pause=unavailable return=disabled\n");
 #endif
 #endif
+#if NP_STATE_MENU
+    if(state_menu) {
+        error=np_runtime_igr_wait_check((void *)NP_BOOT_STAGE,3166988,&elf,
+            NP_IGR_WAIT_BEGIN_ADDR,NP_IGR_WAIT_END_ADDR,&patch_set);
+        if(error){trace("PSXCORE rejected=%s\n",error);goto rejected;}
+    }
+#endif
 #if NP_IGR_RETURN
     if(native) {
         if(!size_np_igr_loader_blob || size_np_igr_loader_blob>NP_IGR_LOADER_END-NP_IGR_LOADER_ENTRY ||
@@ -1365,7 +1382,7 @@ int main(int argc,char **argv) {
            || NP_DISPLAY_UPLOAD_PENDING<NP_IGR_LOADER_ENTRY || NP_DISPLAY_UPLOAD_PENDING%4
            || NP_DISPLAY_UPLOAD_PENDING+4>NP_IGR_LOADER_END
 #endif
-#if NP_STATE_BENCH
+#if NP_STATE_BENCH || NP_STATE_MENU
            || NP_IGR_MENU_STATE_REQUEST<NP_IGR_LOADER_ENTRY
            || NP_IGR_MENU_STATE_REQUEST%_Alignof(NpStateMenuRequest)
            || NP_IGR_MENU_STATE_REQUEST+sizeof(NpStateMenuRequest)>NP_IGR_LOADER_END
@@ -1392,7 +1409,7 @@ int main(int argc,char **argv) {
             trace("PSXCORE rejected=%s\n",error);
             goto rejected;
         }
-#elif NP_STATE_BENCH
+#elif NP_STATE_BENCH || NP_STATE_MENU
         menu_input=NP_IGR_MENU_INPUT;
 #elif NP_IGR_DISC_MENU
         if(np_file_disc_set_selected())menu_input=NP_IGR_MENU_INPUT;
@@ -1405,6 +1422,25 @@ int main(int argc,char **argv) {
         }
         trace("PSXCORE igr-return=enabled trigger=native-menu saves=user-owned status=%08x bytes=24\n",
             NP_IGR_LOADER_STATUS);
+    }
+#endif
+#if NP_STATE_MENU
+    if(state_menu) {
+        const uintptr_t entries[]={NP_STATE_MENU_EVENT_ADDR,NP_STATE_PROBE_PAD_ENTRY_ADDR,
+            NP_STATE_DISPLAY_VBLANK_ADDR,NP_STATE_MENU_BIND_ADDR,NP_STATE_BENCH_MENU_REQUEST_ADDR};
+        for(unsigned i=0;i<sizeof(entries)/sizeof(entries[0]);++i)
+            if(entries[i]<NP_IGR_LOADER_ENTRY || entries[i]>=NP_IGR_LOADER_END || (entries[i]&3u)) {
+                error="state-menu-loader-layout";goto rejected;
+            }
+        const uint32_t heap_size=NP_STATE_BUFFER_BASE-NP_BOOT_RAM_END;
+        const uint32_t old_event[]={0x0c0803a6u,0},new_event[]={0x0c000000u|(entries[0]>>2),0};
+        if(np_patch_add(&patch_set,0x200d74,old_event,new_event,sizeof(old_event)) ||
+           queue_word(0x200184,0x3c050000,0x3c050000|(heap_size>>16)) ||
+           queue_word(0x20018c,0x24a5ffff,0x34a50000|(heap_size&0xffff)) ||
+           queue_word(0x20c07c,0x0c08a278u,0x0c000000u|(entries[1]>>2)) ||
+           queue_word(0x21cda4,0x0c08ba20u,0x0c000000u|(entries[2]>>2))) {
+            error="state-menu-native-hooks";goto rejected;
+        }
     }
 #endif
 #if NP_STATE_PROBE
@@ -1561,6 +1597,15 @@ int main(int argc,char **argv) {
         if(np_state_file_enabled==2) {
             *(NpStateMenuRequest *)NP_IGR_MENU_STATE_REQUEST=np_state_bench_menu_request;
             trace("PSXCORE checkpoint-menu=enabled save-slot=NPBENCH.BIN\n");
+        }
+#endif
+#if NP_STATE_MENU
+        if(state_menu && np_file_state_menu_identity(&file_request,state_disc)) {
+            FlushCache(0);FlushCache(2);
+            ((NpStateMenuBind)(uintptr_t)NP_STATE_MENU_BIND_ADDR)(state_disc,np_audio_records,
+                (volatile uint32_t *)np_dma_raster_cost);
+            *(NpStateMenuRequest *)NP_IGR_MENU_STATE_REQUEST=(NpStateMenuRequest)(uintptr_t)NP_STATE_BENCH_MENU_REQUEST_ADDR;
+            trace("PSXCORE checkpoint-menu=enabled save-slot=RAYSTATE.BIN\n");
         }
 #endif
 #if NP_IGR_DISC_MENU

@@ -282,7 +282,34 @@ np_igr_boundary_observation:
 np_igr_observe_end:
 #endif
 
-#if NP_STATE_PROBE
+#if NP_STATE_MENU_RESIDENT
+    .section ._psxcore_state_menu_event,"ax",@progbits
+    .set noreorder
+    .set noat
+    .balign 16
+    .globl np_state_menu_event
+np_state_menu_event:
+    addiu $sp,$sp,-96
+    sq $ra,48($sp)
+    jal 0x200e98
+    nop
+    la $t0,np_state_rayman_probe
+    lw $t0,0($t0)
+    beqz $t0,1f
+    nop
+    sq $v0,64($sp)
+    sq $v1,80($sp)
+    jal np_state_probe_tick
+    nop
+    lq $v0,64($sp)
+    lq $v1,80($sp)
+1:
+    lq $ra,48($sp)
+    jr $ra
+    addiu $sp,$sp,96
+#endif
+
+#if NP_STATE_PROBE || NP_STATE_MENU_RESIDENT
     .section ._psxcore_state_probe.text,"ax",@progbits
     .balign 16
     .globl np_state_probe_pad_entry

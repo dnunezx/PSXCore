@@ -6,6 +6,7 @@
 #ifndef NP_MENU_TEST
 #include "igrloader_config.h"
 #endif
+#define NP_HAS_STATE_MENU (NP_STATE_BENCH || NP_STATE_MENU)
 #if NP_IGR_DISC_MENU
 #include "../cdswap.h"
 #include "menu_disc_art.h"
@@ -17,16 +18,16 @@ NpCdSwapMenuBindings np_igr_menu_discs;
 #include "menu_display_art.h"
 #endif
 
-#if NP_STATE_BENCH
+#if NP_HAS_STATE_MENU
 #include "../state_probe.h"
 #include "menu_state_art.h"
 
 NpStateMenuRequest np_igr_menu_state_request;
 #endif
 
-#if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU || NP_STATE_BENCH
+#if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU || NP_HAS_STATE_MENU
 enum {
-#if NP_STATE_BENCH
+#if NP_HAS_STATE_MENU
     MAX_MENU_CHOICES=6,
 #else
     MAX_MENU_CHOICES=4,
@@ -77,7 +78,7 @@ static unsigned menu_choices(unsigned choices[MAX_MENU_CHOICES]) {
 #if NP_IGR_DISPLAY_MENU
     choices[count++]=DISPLAY;
 #endif
-#if NP_STATE_BENCH
+#if NP_HAS_STATE_MENU
     if(np_igr_menu_state_request) {
         choices[count++]=SAVE_STATE;
         choices[count++]=LOAD_STATE;
@@ -279,7 +280,7 @@ uint32_t np_igr_menu_buttons(volatile uint32_t *menu) {
 #if NP_IGR_DISPLAY_MENU
         if(choice==DISPLAY)menu[5]=DISPLAY_PRESET;
 #endif
-#if NP_STATE_BENCH
+#if NP_HAS_STATE_MENU
         if(np_igr_menu_state_request && (choice==SAVE_STATE || choice==LOAD_STATE)) {
             unsigned command=choice==SAVE_STATE?NP_STATE_TEST_SAVE_RAYMAN:NP_STATE_TEST_LOAD_RAYMAN;
             if(np_igr_menu_state_request(command)) {
@@ -338,7 +339,7 @@ static void logo(void) {
         np_menu_rect(231+x,126+y,right-x,bottom-y,RGB(255,255,255));
     }
 }
-#if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU || NP_STATE_BENCH
+#if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU || NP_HAS_STATE_MENU
 static uint32_t draw_row(int y,int height,const NpMenuLabel *text,const NpMenuLabel *tail,int selected) {
     uint32_t background=selected?HIGHLIGHT:PANEL;
     np_menu_rect(108,y,424,height,selected?ACCENT:EDGE);
@@ -505,7 +506,7 @@ static int draw_extended_menu(unsigned choice) {
 #if NP_IGR_DISPLAY_MENU
         if(choices[i]==DISPLAY)name=&np_menu_display;
 #endif
-#if NP_STATE_BENCH
+#if NP_HAS_STATE_MENU
         if(choices[i]==SAVE_STATE)name=&np_menu_save_state;
         if(choices[i]==LOAD_STATE)name=&np_menu_load_state;
         if(count>4)draw_row(156+(int)i*29,26,name,tail,choice==choices[i]);
@@ -513,7 +514,7 @@ static int draw_extended_menu(unsigned choice) {
 #endif
         menu_row(161+(int)i*40,name,tail,choice==choices[i]);
     }
-#if NP_STATE_BENCH
+#if NP_HAS_STATE_MENU
     int note_y=count>4?336:count==4?329:302;
 #else
     int note_y=count==4?329:302;
@@ -525,7 +526,7 @@ static int draw_extended_menu(unsigned choice) {
 
 void np_igr_menu_draw(void) {
     unsigned choice=np_menu_selection();
-#if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU || NP_STATE_BENCH
+#if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU || NP_HAS_STATE_MENU
     if(draw_extended_menu(choice))return;
     if(choice>=CHANGE_DISC)choice=KEEP_PLAYING;
 #endif

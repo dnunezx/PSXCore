@@ -1,8 +1,12 @@
 /* Opt-in checkpoint for the synthetic PS1 test disc. */
 #include "state_probe.h"
 #include <stddef.h>
+#ifndef NEWLIB_PORT_AWARE
 #define NEWLIB_PORT_AWARE
+#endif
 #include <io_common.h>
+
+#define NP_HAS_STATE_MENU (NP_STATE_BENCH || NP_STATE_MENU)
 
 #define PROBE_CODE __attribute__((section("._psxcore_state_probe.text")))
 #define PROBE_DATA __attribute__((section("._psxcore_state_probe.data")))
@@ -167,7 +171,12 @@ _Static_assert(sizeof(NpTestCheckpoint)<=AUDIO_CAPTURE_BASE-NP_STATE_BUFFER_BASE
     sizeof(NpTestAudioObservation)<=FILE_TRANSFER_BUFFER-AUDIO_CAPTURE_BASE,
     "checkpoint and audio trace exceed reserved EE memory");
 static volatile NpTestAudioObservation *const audio_trace=(void *)(AUDIO_CAPTURE_BASE|0x20000000u);
-#if NP_AUDIO_GAP_DECLICK
+#if NP_STATE_MENU
+static volatile uint32_t *menu_audio_records PROBE_DATA;
+static volatile uint32_t *menu_dma_raster_cost PROBE_DATA;
+#define np_audio_records menu_audio_records
+#define np_dma_raster_cost (*menu_dma_raster_cost)
+#elif NP_AUDIO_GAP_DECLICK
 extern volatile uint32_t np_audio_records[];
 #endif
 static NpTestCheckpoint *const checkpoint=(void *)(uintptr_t)NP_STATE_BUFFER_BASE;
@@ -442,7 +451,9 @@ typedef struct {
 
 volatile NpGpuDmaObservation np_state_dma_observation PROBE_DMA_DATA;
 #if NP_GPU_DMA_RASTER_SPLIT
+#if !NP_STATE_MENU
 extern volatile uint32_t np_dma_raster_cost;
+#endif
 #endif
 
 typedef struct {
@@ -704,12 +715,17 @@ unsigned char np_state_file_disc_sha256[32] PROBE_FILE_DATA;
 volatile NpStateFileObservation np_state_file_observation PROBE_FILE_DATA;
 static const char state_filename[] PROBE_FILE_RODATA="mass0:/POPS/NPSTATE.BIN";
 static const char events_filename[] PROBE_FILE_RODATA="mass0:/POPS/NPEVENTS.BIN";
-#if NP_STATE_BENCH
+#if NP_HAS_STATE_MENU
 #define BENCH_CODE __attribute__((section("._psxcore_state_bench.text"),noinline))
 #define RAYMAN_FRAME_WAIT_PC UINT32_C(0x801b9574)
 #define RAYMAN_FRAME_WAIT_OFFSET (RAYMAN_FRAME_WAIT_PC&UINT32_C(0x1fffff))
 #define RAYMAN_FRAME_WAIT_WORD UINT32_C(0x8fa20010)
+#if NP_STATE_MENU
+static const char rayman_filename[] PROBE_FILE_RODATA="mass0:/POPS/RAYSTATE.BIN";
+static const char rayman_bench_filename[] PROBE_FILE_RODATA="mass0:/POPS/NPBENCH.BIN";
+#else
 static const char rayman_filename[] PROBE_FILE_RODATA="mass0:/POPS/NPBENCH.BIN";
+#endif
 #else
 static const char rayman_filename[] PROBE_FILE_RODATA="mass0:/POPS/NPPLAY.BIN";
 #endif
@@ -719,13 +735,24 @@ typedef struct {
     uint32_t command;
     int32_t result;
     uint32_t hold, saved_pc, previous_pc, pad_buttons, pad_polls, pad_pressed, admission;
-#if NP_STATE_BENCH
+#if NP_HAS_STATE_MENU
     uint32_t menu_pending, request_frame, menu_requests, feedback, game_scanout_mode;
 #endif
 } NpRaymanProbe;
 volatile NpRaymanProbe np_state_rayman_probe PROBE_REAL_DATA;
 
-#if NP_STATE_BENCH
+#if NP_STATE_MENU
+BENCH_CODE void np_state_menu_bind(const unsigned char disc_identity[32],
+    volatile uint32_t *audio_records,volatile uint32_t *dma_raster_cost) {
+    for(unsigned i=0;i<sizeof(np_state_file_disc_sha256);++i)
+        np_state_file_disc_sha256[i]=disc_identity[i];
+    menu_audio_records=audio_records;
+    menu_dma_raster_cost=dma_raster_cost;
+    np_state_file_enabled=2;
+}
+#endif
+
+#if NP_HAS_STATE_MENU
 BENCH_CODE int np_state_bench_menu_request(unsigned command) {
     volatile NpRaymanProbe *const probe=&np_state_rayman_probe;
     if(np_state_file_enabled!=2 || probe->command ||
@@ -742,6 +769,7 @@ BENCH_CODE int np_state_bench_menu_request(unsigned command) {
 
 PROBE_REAL_CODE int np_state_probe_pad(unsigned char *first,unsigned char *second,unsigned port) {
     if(np_state_file_enabled==2 && !port) {
+#if !NP_STATE_MENU || NP_STATE_MENU_TEST_INPUT
         const uint32_t buttons=np_state_rayman_probe.pad_buttons&0xffffu;
         ++np_state_rayman_probe.pad_polls;
         if(buttons) {
@@ -749,7 +777,8 @@ PROBE_REAL_CODE int np_state_probe_pad(unsigned char *first,unsigned char *secon
             *second &= (unsigned char)~buttons;
             ++np_state_rayman_probe.pad_pressed;
         }
-#if NP_STATE_BENCH
+#endif
+#if NP_HAS_STATE_MENU
         /* Latch the gameplay scanout before the native IGR chord changes it. */
         if(!WORD(IGR_MENU_ACTIVE) && (~((unsigned)*first<<8|*second)&0x0904u)==0x0904u)
             np_state_rayman_probe.game_scanout_mode=WORD(GS_SCANOUT_MODE);
@@ -828,7 +857,7 @@ static PROBE_FILE_CODE const char *checkpoint_filename(unsigned kind) {
 
 static PROBE_FILE_CODE int save_checkpoint_file(unsigned kind) {
     np_state_file_observation.stage=1;
-#if NP_STATE_BENCH
+#if NP_HAS_STATE_MENU
     if(kind==STATE_RAYMAN) {
         const int existing=file_open(checkpoint_filename(kind),FIO_O_RDONLY,0);
         if(existing>=0) {
@@ -884,7 +913,12 @@ static PROBE_FILE_CODE int load_checkpoint_file(unsigned kind) {
     const unsigned events=kind==STATE_FIXTURE_EVENTS;
     np_state_file_observation.stage=3;
     slot_type=0;
-    const int fd=file_open(checkpoint_filename(kind),FIO_O_RDONLY,0);
+    int fd=file_open(checkpoint_filename(kind),FIO_O_RDONLY,0);
+#if NP_STATE_MENU
+    /* The tested Rayman checkpoint format is the same. Read the standalone
+     * slot if the library slot is empty, without ever writing to it. */
+    if(kind==STATE_RAYMAN && fd<0)fd=file_open(rayman_bench_filename,FIO_O_RDONLY,0);
+#endif
     np_state_file_observation.io_result=fd;
     if(fd<0)return -15;
     NpStateFileHeader header;
@@ -908,7 +942,7 @@ static PROBE_FILE_CODE int load_checkpoint_file(unsigned kind) {
        checkpoint->pcm_cursor[1]>=PCM_RING_FRAMES || checkpoint->pcm_cursor[2]>PCM_RING_FRAMES ||
        (checkpoint->pcm_cursor[0]+checkpoint->pcm_cursor[2])%PCM_RING_FRAMES!=checkpoint->pcm_cursor[1])
         return -16;
-#if NP_STATE_BENCH
+#if NP_HAS_STATE_MENU
     if(rayman && (pc!=RAYMAN_FRAME_WAIT_PC ||
        checkpoint->ram[RAYMAN_FRAME_WAIT_OFFSET/4]!=RAYMAN_FRAME_WAIT_WORD))return -16;
 #endif
@@ -1201,7 +1235,7 @@ static __attribute__((section("._psxcore_state_probe.text"),noinline)) int resto
     return NP_STATE_TEST_RESTORED;
 }
 
-#if NP_STATE_BENCH
+#if NP_HAS_STATE_MENU
 static BENCH_CODE void wait_bench_frames(unsigned frames) {
     const uint32_t start=DISPLAY_OBSERVATION->frame;
     for(unsigned i=0;i<256 && DISPLAY_OBSERVATION->frame-start<frames;++i)
@@ -1257,7 +1291,7 @@ static PROBE_REAL_CODE void rayman_probe_tick(void) {
     volatile NpRaymanProbe *const probe=&np_state_rayman_probe;
     const uint32_t command=probe->command;
     if(command!=NP_STATE_TEST_SAVE_RAYMAN && command!=NP_STATE_TEST_LOAD_RAYMAN)return;
-#if NP_STATE_BENCH
+#if NP_HAS_STATE_MENU
     if(probe->menu_pending && !menu_checkpoint_ready(command))return;
 #endif
     const uint32_t pc=WORD(PS1_CPU);
@@ -1298,7 +1332,7 @@ static PROBE_REAL_CODE void rayman_probe_tick(void) {
         }
     }
     probe->result=result;
-#if NP_STATE_BENCH
+#if NP_HAS_STATE_MENU
     if(probe->menu_pending)finish_menu_checkpoint(result);
 #endif
     __asm__ volatile("sync" ::: "memory");

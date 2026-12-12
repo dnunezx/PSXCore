@@ -51,7 +51,13 @@ export NP_IGR_PROBE
 NP_STATE_PROBE ?= 0
 export NP_STATE_PROBE
 NP_STATE_BENCH ?= 0
-export NP_STATE_BENCH
+NP_STATE_MENU ?= 0
+export NP_STATE_BENCH NP_STATE_MENU NP_AUDIO_GAP_DECLICK
+ifeq ($(NP_STATE_MENU),1)
+ifneq ($(NP_STATE_PROBE)$(NP_STATE_BENCH)$(NP_IGR_OBSERVE)$(NP_IGR_WAIT),0000)
+$(error NP_STATE_MENU uses its own resident hooks and cannot be combined with the diagnostic probes)
+endif
+endif
 ifeq ($(NP_STATE_BENCH),1)
 ifneq ($(NP_STATE_PROBE),1)
 $(error NP_STATE_BENCH requires NP_STATE_PROBE=1)
@@ -68,6 +74,11 @@ export NP_IGR_QUIT_PROBE
 NP_IGR_RETURN ?= 1
 NP_IGR_RETURN_PATH ?= mc0:/BOOT/BOOT.ELF
 export NP_IGR_RETURN NP_IGR_RETURN_PATH
+ifeq ($(NP_STATE_MENU),1)
+ifneq ($(NP_IGR_RETURN),1)
+$(error NP_STATE_MENU requires the in-game return menu)
+endif
+endif
 ifeq ($(NP_STATE_BENCH),1)
 ifneq ($(NP_IGR_RETURN),1)
 $(error NP_STATE_BENCH requires the in-game return menu)
@@ -126,7 +137,7 @@ runtime: | build
 	cp src/hdtv.c runtime/hdtv.S build/runtime/
 	cp runtime/startup_failure.c runtime/startup_diag.h build/runtime/
 	cp runtime/igrwait.S runtime/igrwait.h build/runtime/
-ifeq ($(NP_STATE_PROBE),1)
+ifneq ($(filter 1,$(NP_STATE_PROBE) $(NP_STATE_MENU)),)
 	cp runtime/state_probe.c runtime/state_probe.h build/runtime/
 endif
 	cp runtime/igrquit.S runtime/igrquit.h build/runtime/
