@@ -51,9 +51,12 @@ export NP_IGR_PROBE
 NP_STATE_PROBE ?= 0
 export NP_STATE_PROBE
 NP_STATE_BENCH ?= 0
-NP_STATE_MENU ?= 0
-NP_STATE_MENU_MULTI_DISC ?= 0
-export NP_STATE_BENCH NP_STATE_MENU NP_STATE_MENU_MULTI_DISC NP_AUDIO_GAP_DECLICK
+NP_CD_OBSERVE ?= 0
+export NP_CD_OBSERVE
+# Native-menu return. Keep the diagnostic builds on their original hooks.
+NP_IGR_RETURN ?= 1
+NP_STATE_MENU ?= $(if $(filter 1,$(NP_STATE_PROBE) $(NP_STATE_BENCH) $(NP_IGR_OBSERVE) $(NP_IGR_WAIT) $(NP_CD_OBSERVE)),0,$(NP_IGR_RETURN))
+export NP_STATE_BENCH NP_STATE_MENU NP_AUDIO_GAP_DECLICK
 ifeq ($(NP_STATE_MENU),1)
 ifneq ($(NP_STATE_PROBE)$(NP_STATE_BENCH)$(NP_IGR_OBSERVE)$(NP_IGR_WAIT),0000)
 $(error NP_STATE_MENU uses its own resident hooks and cannot be combined with the diagnostic probes)
@@ -71,8 +74,6 @@ endif
 endif
 NP_IGR_QUIT_PROBE ?= 0
 export NP_IGR_QUIT_PROBE
-# Native-menu return. No save drain or new shortcut.
-NP_IGR_RETURN ?= 1
 NP_IGR_RETURN_PATH ?= mc0:/BOOT/BOOT.ELF
 export NP_IGR_RETURN NP_IGR_RETURN_PATH
 ifeq ($(NP_STATE_MENU),1)
@@ -85,8 +86,6 @@ ifneq ($(NP_IGR_RETURN),1)
 $(error NP_STATE_BENCH requires the in-game return menu)
 endif
 endif
-NP_CD_OBSERVE ?= 0
-export NP_CD_OBSERVE
 # The one-shot pause diagnostic uses the single-disc build's empty CD TOC arena.
 NP_CD_SWAP ?= $(if $(filter 1,$(NP_IGR_PROBE)),0,1)
 ifeq ($(NP_IGR_PROBE)$(NP_CD_SWAP),11)
@@ -94,7 +93,8 @@ $(error NP_IGR_PROBE requires NP_CD_SWAP=0)
 endif
 NP_IGR_DISC_MENU ?= $(if $(filter 11,$(NP_IGR_RETURN)$(NP_CD_SWAP)),1,0)
 NP_IGR_DISPLAY_MENU ?= $(if $(filter 1,$(NP_IGR_RETURN)),1,0)
-export NP_CD_SWAP NP_IGR_DISC_MENU NP_IGR_DISPLAY_MENU
+NP_STATE_MENU_MULTI_DISC ?= $(if $(filter 11,$(NP_STATE_MENU)$(NP_CD_SWAP)),1,0)
+export NP_CD_SWAP NP_IGR_DISC_MENU NP_IGR_DISPLAY_MENU NP_STATE_MENU_MULTI_DISC
 ifeq ($(NP_IGR_DISPLAY_MENU),1)
 ifneq ($(NP_IGR_RETURN),1)
 $(error NP_IGR_DISPLAY_MENU requires NP_IGR_RETURN=1)
