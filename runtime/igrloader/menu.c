@@ -24,6 +24,15 @@ NpCdSwapMenuBindings np_igr_menu_discs;
 
 NpStateMenuRequest np_igr_menu_state_request;
 #endif
+#if NP_STATE_MENU
+#include "psxcore_file.h"
+#include "menu_slots_art.h"
+void np_menu_preview_invalidate(void);
+int np_menu_preview_prepare(const NpStateSlotPreview *slots,unsigned selection);
+void np_menu_preview_draw(unsigned slot,unsigned x,unsigned y,unsigned width,unsigned height,int large);
+static const NpStateSlotPreview *state_slots;
+static unsigned overwrite_slot,slot_notice;
+#endif
 
 #if NP_IGR_DISC_MENU || NP_IGR_DISPLAY_MENU || NP_HAS_STATE_MENU
 enum {
@@ -57,6 +66,10 @@ enum {
     LIBRARY_USE,
     SAVE_STATE,
     LOAD_STATE,
+#if NP_STATE_MENU
+    SAVE_SLOT_FIRST=32,
+    LOAD_SLOT_FIRST=SAVE_SLOT_FIRST+NP_FILE_STATE_SLOTS,
+#endif
     CANCEL=0x20,
     CONFIRM=0x40,
     UP=0x1000,
@@ -66,6 +79,40 @@ enum {
     PREVIOUS=UP|LEFT,
     NEXT=DOWN|RIGHT
 };
+
+#if NP_STATE_MENU
+static int slot_picker(unsigned choice) {
+    return choice>=SAVE_SLOT_FIRST && choice<LOAD_SLOT_FIRST+NP_FILE_STATE_SLOTS;
+}
+
+static int slot_input(volatile uint32_t *menu,unsigned choice,uint32_t buttons) {
+    const int saving=choice<LOAD_SLOT_FIRST;
+    const unsigned first=saving?SAVE_SLOT_FIRST:LOAD_SLOT_FIRST,slot=choice-first;
+    if(buttons&CANCEL) {
+        if(overwrite_slot)overwrite_slot=0;
+        else menu[5]=saving?SAVE_STATE:LOAD_STATE;
+        slot_notice=0;
+    } else if(buttons&(PREVIOUS|NEXT)) {
+        if(buttons&PREVIOUS) {if(slot>0)--menu[5];}
+        else if(slot+1<NP_FILE_STATE_SLOTS)++menu[5];
+        overwrite_slot=slot_notice=0;
+    } else if(buttons&CONFIRM) {
+        if(saving && state_slots[slot].status!=NP_SLOT_EMPTY && !overwrite_slot) {
+            overwrite_slot=1;
+            return 0;
+        }
+        const int response=np_state_slot_request(saving?NP_STATE_TEST_SAVE_RAYMAN:NP_STATE_TEST_LOAD_RAYMAN,slot);
+        if(response==NP_SLOT_QUEUED) {
+            menu[5]=KEEP_PLAYING;
+            return CONFIRM;
+        }
+        if(response==NP_SLOT_RECOVERED)np_menu_preview_invalidate();
+        slot_notice=(unsigned)response;
+        overwrite_slot=0;
+    }
+    return 0;
+}
+#endif
 
 static unsigned menu_choices(unsigned choices[MAX_MENU_CHOICES]) {
     unsigned count=0;
@@ -229,6 +276,9 @@ static void display_input(volatile uint32_t *menu,unsigned choice,uint32_t butto
 uint32_t np_igr_menu_buttons(volatile uint32_t *menu) {
     uint32_t buttons=menu[0];
     unsigned choice=menu[5];
+#if NP_STATE_MENU
+    if(slot_picker(choice) && state_slots)return slot_input(menu,choice,buttons);
+#endif
 #if NP_IGR_DISPLAY_MENU
     if(choice>=DISPLAY_PRESET && choice<=LIBRARY_USE) {
         display_input(menu,choice,buttons);
@@ -282,11 +332,18 @@ uint32_t np_igr_menu_buttons(volatile uint32_t *menu) {
 #endif
 #if NP_HAS_STATE_MENU
         if(np_igr_menu_state_request && (choice==SAVE_STATE || choice==LOAD_STATE)) {
+#if NP_STATE_MENU
+            state_slots=np_state_slots_refresh();
+            np_menu_preview_invalidate();
+            overwrite_slot=slot_notice=0;
+            menu[5]=choice==SAVE_STATE?SAVE_SLOT_FIRST:LOAD_SLOT_FIRST;
+#else
             unsigned command=choice==SAVE_STATE?NP_STATE_TEST_SAVE_RAYMAN:NP_STATE_TEST_LOAD_RAYMAN;
             if(np_igr_menu_state_request(command)) {
                 menu[5]=KEEP_PLAYING;
                 return CONFIRM;
             }
+#endif
         }
 #endif
     }
@@ -463,6 +520,51 @@ static void draw_library(unsigned choice) {
 }
 #endif
 
+#if NP_STATE_MENU
+static void draw_slots(unsigned choice) {
+    static const NpMenuLabel *const slot_names[]={
+        &np_slots_slot1,&np_slots_slot2,&np_slots_slot3,&np_slots_slot4,&np_slots_slot5
+    };
+    static const NpMenuLabel *const disc_names[]={&np_slots_disc1,&np_slots_disc2,&np_slots_disc3,&np_slots_disc4};
+    const int saving=choice<LOAD_SLOT_FIRST;
+    const unsigned selected=choice-(saving?SAVE_SLOT_FIRST:LOAD_SLOT_FIRST);
+    const NpMenuLabel *const title=saving?&np_menu_save_state:&np_menu_load_state;
+    const int previews=np_menu_preview_prepare(state_slots,selected);
+    int show_disc=0;
+#if NP_IGR_DISC_MENU
+    NpCdSwapMenuState discs;
+    show_disc=np_igr_menu_discs.read && np_igr_menu_discs.read(&discs);
+#endif
+    extended_panel();
+    label(320-(int)title->width/2,112,INK,PANEL,title);
+    for(unsigned slot=0;slot<NP_FILE_STATE_SLOTS;++slot) {
+        const int y=138+(int)slot*39;
+        const NpStateSlotPreview *view=&state_slots[slot];
+        const uint32_t background=slot==selected?HIGHLIGHT:PANEL;
+        np_menu_rect(91,y,229,36,slot==selected?ACCENT:EDGE);
+        np_menu_rect(92,y+1,227,34,background);
+        np_menu_rect(101,y+3,40,30,PANEL);
+        label(152,y+5,INK,background,slot_names[slot]);
+        const NpMenuLabel *status=NULL;
+        if(view->status==NP_SLOT_EMPTY)status=&np_slots_empty;
+        else if(view->status==NP_SLOT_LEGACY)status=&np_slots_preview_unavailable;
+        else if(view->status==NP_SLOT_UNREADABLE)status=&np_slots_unreadable;
+        if(status)label(152,y+19,MUTED,background,status);
+        if(show_disc && (view->status==NP_SLOT_READY || view->status==NP_SLOT_LEGACY))
+            label(306-(int)disc_names[view->disc]->width,y+5,MUTED,background,disc_names[view->disc]);
+        if(previews && view->status==NP_SLOT_READY)np_menu_preview_draw(slot,101,y+3,40,30,0);
+    }
+    np_menu_rect(334,154,218,164,EDGE);
+    np_menu_rect(335,155,216,162,PANEL);
+    if(previews && state_slots[selected].status==NP_SLOT_READY)
+        np_menu_preview_draw(selected,335,155,216,162,1);
+    const NpMenuLabel *hint=overwrite_slot?&np_slots_overwrite:
+        slot_notice==NP_SLOT_RECOVERED?&np_slots_recovered:
+        slot_notice==NP_SLOT_WRONG_DISC?&np_slots_wrong_disc:&np_slots_slot_controls;
+    label(320-(int)hint->width/2,342,MUTED,PANEL,hint);
+}
+#endif
+
 static int draw_extended_menu(unsigned choice) {
 #if NP_IGR_DISPLAY_MENU
     np_display_prepare_scanlines();
@@ -470,6 +572,12 @@ static int draw_extended_menu(unsigned choice) {
         if(choice>=LIBRARY_PRESET)draw_library(choice);
         else if(choice>=FIT_LEFT)draw_screen_fit(choice);
         else draw_display(choice);
+        return 1;
+    }
+#endif
+#if NP_STATE_MENU
+    if(slot_picker(choice) && state_slots) {
+        draw_slots(choice);
         return 1;
     }
 #endif

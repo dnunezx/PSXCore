@@ -1052,6 +1052,12 @@ int np_file_state_menu_bind(NpStateMenuIdentity *identity) {
         if(launch_disc_set.count<2 || launch_disc_set.count>4)return 0;
         identity->discs=launch_disc_set.count;
         identity->rayman=identity->legacy_slot=0;
+        NpSha256 set_hash;
+        unsigned order[4];
+        static const char domain[]="PSXCore checkpoint disc set";
+        np_sha256_init(&set_hash);
+        np_sha256_update(&set_hash,domain,sizeof(domain));
+        np_sha256_update(&set_hash,launch_disc_set.disc_volume,sizeof(launch_disc_set.disc_volume));
         for(unsigned i=0;i<identity->discs;++i) {
             const NpFileDiscEntry *entry=&launch_disc_set.entries[i];
             NpSha256 hash;
@@ -1059,11 +1065,23 @@ int np_file_state_menu_bind(NpStateMenuIdentity *identity) {
             np_sha256_update(&hash,launch_disc_set.disc_volume,sizeof(launch_disc_set.disc_volume));
             np_sha256_update(&hash,entry,sizeof(*entry));
             np_sha256_final(&hash,identity->disc_keys[i]);
+            unsigned j=i;
+            while(j && memcmp(identity->disc_keys[i],identity->disc_keys[order[j-1]],32)<0) {
+                order[j]=order[j-1];
+                --j;
+            }
+            order[j]=i;
         }
+        for(unsigned i=0;i<identity->discs;++i)
+            np_sha256_update(&set_hash,identity->disc_keys[order[i]],32);
+        np_sha256_final(&set_hash,identity->key);
     }
 #endif
-    return fileXioDevctl("pfs1:",NP_FILE_CTL_STATE_BIND,identity->disc_keys,
-        identity->discs*sizeof(identity->disc_keys[0]),NULL,0)>=0;
+    NpFileStateBinding binding;
+    memcpy(binding.game,identity->key,sizeof(binding.game));
+    memcpy(binding.discs,identity->disc_keys,sizeof(binding.discs));
+    binding.count=identity->discs;
+    return fileXioDevctl("pfs1:",NP_FILE_CTL_STATE_BIND,&binding,sizeof(binding),NULL,0)>=0;
 }
 #endif
 

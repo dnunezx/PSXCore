@@ -66,6 +66,18 @@ typedef int (*NpStateMenuDiscSlot)(void);
 typedef void (*NpStateMenuBind)(const NpStateMenuIdentity *identity,
     volatile uint32_t *audio_records,volatile uint32_t *dma_raster_cost,NpStateMenuDiscSlot current_disc);
 
+#define NP_STATE_PREVIEW_WIDTH 64u
+#define NP_STATE_PREVIEW_HEIGHT 48u
+enum { NP_SLOT_EMPTY, NP_SLOT_READY, NP_SLOT_LEGACY, NP_SLOT_UNREADABLE };
+enum { NP_SLOT_STAY, NP_SLOT_QUEUED, NP_SLOT_RECOVERED, NP_SLOT_WRONG_DISC };
+typedef struct {
+    _Alignas(4) uint16_t pixels[NP_STATE_PREVIEW_WIDTH*NP_STATE_PREVIEW_HEIGHT];
+    uint8_t status, disc;
+    uint16_t reserved;
+} NpStateSlotPreview;
+const NpStateSlotPreview *np_state_slots_refresh(void);
+int np_state_slot_request(unsigned command,unsigned slot);
+
 void np_state_cd_assert_irq(unsigned line);
 void np_state_timer_assert_irq(unsigned line);
 void np_state_dma_assert_irq(unsigned line);

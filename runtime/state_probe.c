@@ -708,7 +708,7 @@ typedef struct {
     unsigned char disc_sha256[32];
 } NpStateFileHeader;
 
-enum { STATE_FILE_MAGIC=0x4653504eu, STATE_FILE_VERSION=1, STATE_FILE_COMMIT=0x454e4f44u,
+enum { STATE_FILE_MAGIC=0x4653504eu, STATE_FILE_VERSION=1, STATE_FILE_COMMIT=NP_FILE_STATE_COMMIT,
        STATE_FILE_HAS_EVENTS=1u<<8, STATE_FILE_RAYMAN=1u<<9 };
 typedef struct { uint32_t checksum, commit; } NpStateFileFooter;
 typedef struct { uint32_t stage, bytes, checksum; int32_t io_result; } NpStateFileObservation;
@@ -728,6 +728,7 @@ static const char events_filename[] PROBE_FILE_RODATA="mass0:/POPS/NPEVENTS.BIN"
 static const char rayman_filename[] PROBE_FILE_RODATA="mass0:/POPS/RAYSTATE.BIN";
 static const char rayman_bench_filename[] PROBE_FILE_RODATA="mass0:/POPS/NPBENCH.BIN";
 #define LIBRARY_SLOT_PATH "pfs1:" NP_FILE_STATE_SLOT0
+#define LIBRARY_PAIR_PATH "pfs1:" NP_FILE_STATE_SLOT_PAIR
 typedef struct { uint32_t registers[6],delay; } NpLibraryCounter;
 typedef struct {
     uint32_t irq_status,irq_mask,dma_priority,dma_interrupt;
@@ -735,6 +736,17 @@ typedef struct {
     NpLibraryCounter counters[3];
 } NpLibraryDeviceState;
 typedef struct { NpStateFileHeader format; uint32_t generation; } NpLibraryHeader;
+typedef struct {
+    NpLibraryHeader state;
+    uint32_t slot, preview_checksum;
+    unsigned char game[32];
+} NpSlotHeader;
+typedef struct { uint32_t generation; unsigned copy; } NpSlotVersion;
+static NpStateSlotPreview slot_previews[NP_FILE_STATE_SLOTS];
+static uint16_t preview_scratch[NP_STATE_PREVIEW_WIDTH*NP_STATE_PREVIEW_HEIGHT] __attribute__((aligned(4)));
+static NpSlotVersion slot_versions[NP_FILE_STATE_SLOTS];
+static NpSlotVersion rejected_versions[NP_FILE_STATE_SLOTS];
+static unsigned requested_slot, staged_load, staged_disc;
 static NpLibraryDeviceState library_devices PROBE_DATA;
 static unsigned library_loaded PROBE_DATA;
 #else
@@ -1048,13 +1060,13 @@ static PROBE_CODE void restore_library_devices(const uint32_t timers[3]) {
     }
 }
 
-static PROBE_FILE_CODE void library_header(NpLibraryHeader *header,unsigned generation) {
+static PROBE_FILE_CODE void library_header(NpLibraryHeader *header,unsigned generation,unsigned disc) {
     checkpoint_file_header(&header->format,STATE_RAYMAN);
     header->format.version=2;
     header->format.audio_flags=NP_AUDIO_GAP_DECLICK;
     header->format.core_bytes+=sizeof(library_devices);
     for(unsigned i=0;i<sizeof(header->format.disc_sha256);++i)
-        header->format.disc_sha256[i]=menu_identity.disc_keys[library_active_disc][i];
+        header->format.disc_sha256[i]=menu_identity.disc_keys[disc][i];
     header->generation=generation;
 }
 
@@ -1093,7 +1105,7 @@ static PROBE_FILE_CODE int read_library_slot(unsigned slot,uint32_t *generation)
     uint32_t checksum=2166136261u;
     int result=move_file_words(fd,&header,sizeof(header),0,&checksum);
     if(!result) {
-        library_header(&expected,header.generation);
+        library_header(&expected,header.generation,library_active_disc);
         const StateFileWord *const a=(const void *)&header,*const b=(const void *)&expected;
         for(unsigned i=0;i<sizeof(header)/4;++i)if(a[i]!=b[i])result=-16;
         if(!header.generation)result=-16;
@@ -1113,42 +1125,19 @@ static PROBE_FILE_CODE int read_library_slot(unsigned slot,uint32_t *generation)
     return 0;
 }
 
-static PROBE_FILE_CODE int library_slots(uint32_t generations[2],int writing) {
+static PROBE_FILE_CODE int legacy_slots(uint32_t generations[2]) {
     const int first=read_library_slot(0,&generations[0]);
     const int second=read_library_slot(1,&generations[1]);
-    if(writing && (first || second))return -15;
     if(!generations[0] && !generations[1])return first || second ? -15 : -1;
     if(!generations[0])return 1;
     if(!generations[1])return 0;
     return (int32_t)(generations[1]-generations[0])>0?1:0;
 }
 
-static PROBE_FILE_CODE int save_library_slot(unsigned slot,uint32_t generation) {
-    NpLibraryHeader header;
-    library_header(&header,generation);
-    NpStateFileFooter footer={2166136261u,STATE_FILE_COMMIT};
-    char path[]=LIBRARY_SLOT_PATH;
-    path[sizeof(path)-2]=(char)('0'+library_active_disc*2+slot);
-    const int fd=file_open(path,FIO_O_WRONLY|FIO_O_CREAT|FIO_O_TRUNC,0666);
-    if(fd<0)return -15;
-    int result=move_file_words(fd,&header,sizeof(header),1,&footer.checksum);
-    const uint32_t ring=checkpoint->pcm_pointer;
-    checkpoint->pcm_pointer=0;
-    if(!result)result=library_payload(fd,1,&footer.checksum);
-    checkpoint->pcm_pointer=ring;
-    if(!result)result=move_file_words(fd,&footer,sizeof(footer),1,NULL);
-    const int closed=file_close(fd);
-    if(result || closed<0)return -15;
-    np_state_file_observation.bytes=sizeof(header)+header.format.core_bytes+header.format.vram_bytes+sizeof(footer);
-    np_state_file_observation.checksum=footer.checksum;
-    np_state_file_observation.stage=2;
-    return NP_STATE_TEST_OK;
-}
-
-static PROBE_FILE_CODE int load_library_checkpoint(void) {
+static PROBE_FILE_CODE int load_legacy_checkpoint(void) {
     uint32_t generations[2];
     np_state_file_observation.stage=3;
-    const int latest=library_slots(generations,0);
+    const int latest=legacy_slots(generations);
     library_loaded=0;
     if(latest<0)
         return latest==-1 && menu_identity.legacy_slot ? load_checkpoint_file(STATE_RAYMAN) : -15;
@@ -1163,6 +1152,242 @@ static PROBE_FILE_CODE int load_library_checkpoint(void) {
     library_loaded=1;
     np_state_file_observation.stage=4;
     return 0;
+}
+
+static int same_state_words(const void *a,const void *b,unsigned bytes) {
+    const StateFileWord *left=a,*right=b;
+    for(unsigned i=0;i<bytes/4;++i)if(left[i]!=right[i])return 0;
+    return 1;
+}
+
+static uint32_t preview_checksum(const uint16_t *pixels) {
+    uint32_t checksum=2166136261u;
+    for(unsigned i=0;i<NP_STATE_PREVIEW_WIDTH*NP_STATE_PREVIEW_HEIGHT;++i)
+        checksum=(checksum^pixels[i])*16777619u;
+    return checksum;
+}
+
+static uint16_t vram_pixel(unsigned x,unsigned y) {
+    const uint32_t word=checkpoint->vram[y/VRAM_STRIP_HEIGHT].pixels[
+        (y%VRAM_STRIP_HEIGHT)*VRAM_WIDTH/2+(x%VRAM_WIDTH)/2];
+    return (uint16_t)(word>>((x&1u)*16));
+}
+
+static unsigned vram_byte(unsigned x,unsigned y) {
+    return (vram_pixel(x/2,y)>>((x&1u)*8))&255u;
+}
+
+static void capture_slot_preview(uint16_t *pixels) {
+    static const uint8_t divider[]={10,8,5,4};
+    const uint32_t *display=checkpoint->display_commands;
+    const unsigned mode=display[0]&255u;
+    const unsigned x0=display[1]&1023u,y0=(display[1]>>10)&511u;
+    const unsigned hstart=display[2]&4095u,hend=(display[2]>>12)&4095u;
+    const unsigned vstart=display[3]&1023u,vend=(display[3]>>10)&1023u;
+    unsigned width=((hend-hstart)&4095u)/(mode&0x40u?7u:divider[mode&3u]);
+    unsigned height=((vend-vstart)&1023u)*((mode&0x24u)==0x24u?2u:1u);
+    if(width>640u)width=640u;
+    if(height>512u)height=512u;
+    for(unsigned row=0;row<NP_STATE_PREVIEW_HEIGHT;++row) {
+        const unsigned y=(y0+(2*row+1)*height/(2*NP_STATE_PREVIEW_HEIGHT))%VRAM_HEIGHT;
+        for(unsigned col=0;col<NP_STATE_PREVIEW_WIDTH;++col) {
+            const unsigned x=(2*col+1)*width/(2*NP_STATE_PREVIEW_WIDTH);
+            uint16_t pixel=0;
+            if(width && height && !(checkpoint->gpu_status&GPU_DISPLAY_DISABLED)) {
+                if(mode&0x10u) {
+                    const unsigned byte=x0*2+x*3;
+                    pixel=(uint16_t)((vram_byte(byte,y)>>3)|((vram_byte(byte+1,y)>>3)<<5)|
+                        ((vram_byte(byte+2,y)>>3)<<10));
+                } else pixel=vram_pixel(x0+x,y);
+            }
+            *pixels++=pixel|0x8000u;
+        }
+    }
+}
+
+static int slot_file(unsigned slot,unsigned copy,int writing) {
+    char path[]=LIBRARY_PAIR_PATH;
+    path[sizeof(path)-3]=(char)('0'+slot);
+    path[sizeof(path)-2]=(char)('0'+copy);
+    return file_open(path,writing?FIO_O_WRONLY|FIO_O_CREAT|FIO_O_TRUNC:FIO_O_RDONLY,0666);
+}
+
+static int slot_disc(const NpSlotHeader *header,unsigned slot) {
+    if(header->slot!=slot || !header->state.generation ||
+       !same_state_words(header->game,menu_identity.key,sizeof(header->game)))return -1;
+    for(unsigned disc=0;disc<menu_identity.discs;++disc) {
+        NpLibraryHeader expected;
+        library_header(&expected,header->state.generation,disc);
+        expected.format.version=3;
+        if(same_state_words(&expected,&header->state,sizeof(expected)))return (int)disc;
+    }
+    return -1;
+}
+
+/* Read the small catalog prefix unless the selected state must be verified.
+ * The bridge checks the commit footer before opening either copy. */
+static int read_numbered_slot(unsigned slot,unsigned copy,NpSlotHeader *header,
+    uint16_t *pixels,int full) {
+    const int fd=slot_file(slot,copy,0);
+    if(fd<0)return fd==-2 || fd==-4 ? 0 : fd==-22 ? -16 : -15;
+    uint32_t checksum=2166136261u;
+    int result=move_file_words(fd,header,sizeof(*header),0,&checksum);
+    if(!result && slot_disc(header,slot)<0)result=-16;
+    if(!result)result=move_file_words(fd,pixels,sizeof(preview_scratch),0,&checksum);
+    if(!result && preview_checksum(pixels)!=header->preview_checksum)result=-16;
+    if(!result && full) {
+        result=library_payload(fd,0,&checksum);
+        NpStateFileFooter footer;
+        if(!result)result=move_file_words(fd,&footer,sizeof(footer),0,NULL);
+        if(!result && (footer.commit!=STATE_FILE_COMMIT || footer.checksum!=checksum || !library_valid_payload()))result=-16;
+        if(!result) {
+            const int tail=file_read(fd,(void *)(FILE_TRANSFER_BUFFER|0x20000000u),1);
+            if(tail<0) {
+                np_state_file_observation.io_result=tail;
+                result=-15;
+            } else if(tail)result=-16;
+        }
+    }
+    if(result==-15 && np_state_file_observation.io_result>=0)result=-16;
+    if(file_close(fd)<0)return -15;
+    return result?result:1;
+}
+
+static int legacy_present(unsigned disc) {
+    for(unsigned copy=0;copy<2;++copy) {
+        char path[]=LIBRARY_SLOT_PATH;
+        path[sizeof(path)-2]=(char)('0'+disc*2+copy);
+        const int fd=file_open(path,FIO_O_RDONLY,0);
+        if(fd<0)continue;
+        NpLibraryHeader header,expected;
+        const int read=move_file_words(fd,&header,sizeof(header),0,NULL);
+        const int closed=file_close(fd);
+        if(read || closed<0 || !header.generation)continue;
+        library_header(&expected,header.generation,disc);
+        if(same_state_words(&header,&expected,sizeof(expected)))return 1;
+    }
+    if(menu_identity.legacy_slot && !disc) {
+        const int fd=file_open(rayman_filename,FIO_O_RDONLY,0);
+        if(fd>=0){file_close(fd);return 1;}
+        const int bench=file_open(rayman_bench_filename,FIO_O_RDONLY,0);
+        if(bench>=0){file_close(bench);return 1;}
+    }
+    return 0;
+}
+
+static void show_slot(unsigned slot,unsigned copy,const NpSlotHeader *header,const uint16_t *pixels) {
+    NpStateSlotPreview *view=&slot_previews[slot];
+    if(view->pixels!=pixels)
+        copy_words((uint32_t *)view->pixels,(const uint32_t *)pixels,sizeof(view->pixels)/4);
+    view->disc=(uint8_t)slot_disc(header,slot);
+    view->status=NP_SLOT_READY;
+    slot_versions[slot]=(NpSlotVersion){header->state.generation,copy};
+}
+
+static int catalog_copy(unsigned slot,unsigned copy,NpSlotHeader *header,uint16_t *pixels) {
+    const int result=read_numbered_slot(slot,copy,header,pixels,0);
+    const NpSlotVersion rejected=rejected_versions[slot];
+    if(result>0 && rejected.copy==copy && rejected.generation==header->state.generation)return -16;
+    return result;
+}
+
+const NpStateSlotPreview *np_state_slots_refresh(void) {
+    if(!np_state_file_enabled || np_state_rayman_probe.command)return slot_previews;
+    for(unsigned slot=0;slot<NP_FILE_STATE_SLOTS;++slot) {
+        NpStateSlotPreview *view=&slot_previews[slot];
+        NpSlotHeader first,second;
+        const int a=catalog_copy(slot,0,&first,view->pixels);
+        const int b=catalog_copy(slot,1,&second,preview_scratch);
+        if(b>0 && (a<=0 || (int32_t)(second.state.generation-first.state.generation)>0))
+            show_slot(slot,1,&second,preview_scratch);
+        else if(a>0)show_slot(slot,0,&first,view->pixels);
+        else {
+            view->status=a<0 || b<0?NP_SLOT_UNREADABLE:NP_SLOT_EMPTY;
+            if(slot<menu_identity.discs && legacy_present(slot)) {
+                view->status=NP_SLOT_LEGACY;
+                view->disc=(uint8_t)slot;
+            }
+            slot_versions[slot]=(NpSlotVersion){0,0};
+        }
+    }
+    return slot_previews;
+}
+
+static int save_numbered_slot(unsigned slot,unsigned copy,uint32_t generation) {
+    NpSlotHeader header;
+    library_header(&header.state,generation,library_active_disc);
+    header.state.format.version=3;
+    header.slot=slot;
+    capture_slot_preview(preview_scratch);
+    header.preview_checksum=preview_checksum(preview_scratch);
+    copy_words((uint32_t *)header.game,(const uint32_t *)menu_identity.key,sizeof(header.game)/4);
+    NpStateFileFooter footer={2166136261u,STATE_FILE_COMMIT};
+    const int fd=slot_file(slot,copy,1);
+    if(fd<0)return -15;
+    int result=move_file_words(fd,&header,sizeof(header),1,&footer.checksum);
+    if(!result)result=move_file_words(fd,preview_scratch,sizeof(preview_scratch),1,&footer.checksum);
+    const uint32_t ring=checkpoint->pcm_pointer;
+    checkpoint->pcm_pointer=0;
+    if(!result)result=library_payload(fd,1,&footer.checksum);
+    checkpoint->pcm_pointer=ring;
+    if(!result)result=move_file_words(fd,&footer,sizeof(footer),1,NULL);
+    const int closed=file_close(fd);
+    if(result || closed<0)return -15;
+    rejected_versions[slot]=(NpSlotVersion){0,0};
+    np_state_file_observation.bytes=sizeof(header)+sizeof(preview_scratch)+header.state.format.core_bytes+
+        header.state.format.vram_bytes+sizeof(footer);
+    np_state_file_observation.checksum=footer.checksum;
+    np_state_file_observation.stage=2;
+    return NP_STATE_TEST_OK;
+}
+
+static int next_slot_copy(unsigned slot,uint32_t *generation) {
+    NpSlotHeader first,second;
+    const int a=read_numbered_slot(slot,0,&first,preview_scratch,1);
+    const int b=read_numbered_slot(slot,1,&second,preview_scratch,1);
+    if(a==-15 || b==-15)return -1;
+    const int keep_second=b>0 && (a<=0 || (int32_t)(second.state.generation-first.state.generation)>0);
+    const uint32_t newest=keep_second?second.state.generation:a>0?first.state.generation:0;
+    *generation=newest==UINT32_MAX?1:newest+1;
+    return a>0 && !keep_second?1:0;
+}
+
+int np_state_slot_request(unsigned command,unsigned slot) {
+    if(slot>=NP_FILE_STATE_SLOTS || np_state_rayman_probe.command)return NP_SLOT_STAY;
+    staged_load=0;
+    if(command==NP_STATE_TEST_LOAD_RAYMAN) {
+        NpStateSlotPreview *view=&slot_previews[slot];
+        const int disc=menu_current_disc?menu_current_disc():0;
+        if(view->status!=NP_SLOT_READY && view->status!=NP_SLOT_LEGACY)return NP_SLOT_STAY;
+        if(disc<0 || disc!=view->disc)return NP_SLOT_WRONG_DISC;
+        library_active_disc=(unsigned)disc;
+        if(view->status==NP_SLOT_LEGACY) {
+            if(load_legacy_checkpoint()){view->status=NP_SLOT_UNREADABLE;return NP_SLOT_STAY;}
+        } else {
+            NpSlotHeader header;
+            const NpSlotVersion selected=slot_versions[slot];
+            int result=read_numbered_slot(slot,selected.copy,&header,preview_scratch,1);
+            if(result!=1 || header.state.generation!=selected.generation) {
+                if(result==-16)rejected_versions[slot]=selected;
+                if(read_numbered_slot(slot,selected.copy^1u,&header,preview_scratch,1)==1) {
+                    show_slot(slot,selected.copy^1u,&header,preview_scratch);
+                    return NP_SLOT_RECOVERED;
+                }
+                view->status=NP_SLOT_UNREADABLE;
+                return NP_SLOT_STAY;
+            }
+            if(slot_disc(&header,slot)!=disc)return NP_SLOT_WRONG_DISC;
+            checkpoint->pcm_pointer=WORD(PCM_RING_POINTER)&0x0fffffffu;
+            audio_observation_enabled=0;
+            slot_type=NP_STATE_TEST_SAVE_RAYMAN;
+            library_loaded=1;
+            np_state_file_observation.stage=4;
+        }
+        staged_disc=(unsigned)disc;
+        staged_load=1;
+    }
+    requested_slot=slot;
+    return np_state_bench_menu_request(command)?NP_SLOT_QUEUED:NP_SLOT_STAY;
 }
 #endif
 
@@ -1556,16 +1781,15 @@ static PROBE_REAL_CODE void rayman_probe_tick(void) {
         probe->admission=0;
         if(command==NP_STATE_TEST_SAVE_RAYMAN) {
 #if NP_STATE_MENU
-            uint32_t generations[2];
-            const int latest=library_slots(generations,1);
-            if(latest<-1)result=-15;
+            uint32_t generation;
+            const int copy=next_slot_copy(requested_slot,&generation);
+            if(copy<0)result=-15;
             else {
                 result=capture_library_devices()?capture(command):-11;
                 if(result==NP_STATE_TEST_OK) {
                     probe->saved_pc=checkpoint->cpu[0];
-                    uint32_t next=latest<0?1:generations[latest]+1;
                     np_state_file_observation.stage=1;
-                    result=save_library_slot(latest==0,next?next:1);
+                    result=save_numbered_slot(requested_slot,(unsigned)copy,generation);
                 }
             }
 #else
@@ -1577,7 +1801,8 @@ static PROBE_REAL_CODE void rayman_probe_tick(void) {
 #endif
         } else {
 #if NP_STATE_MENU
-            result=load_library_checkpoint();
+            result=staged_load?(staged_disc==library_active_disc?0:-18):load_legacy_checkpoint();
+            staged_load=0;
 #else
             result=load_checkpoint_file(STATE_RAYMAN);
 #endif

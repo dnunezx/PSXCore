@@ -31,6 +31,13 @@
 #define NP_FILE_CTL_CUE_CHECK 0x50584304u
 #define NP_FILE_CTL_STATE_BIND 0x50584305u
 #define NP_FILE_STATE_SLOT0 "/ps1emu/state0"
+#define NP_FILE_STATE_SLOT_PAIR "/ps1emu/slot00"
+#define NP_FILE_STATE_SLOTS 5u
+#define NP_FILE_STATE_COMMIT UINT32_C(0x454e4f44)
+typedef struct {
+    unsigned char game[32], discs[4][32];
+    uint32_t count;
+} NpFileStateBinding;
 /* The runtime uses the selected existing pair; frontends may provision cards. */
 typedef struct {
     uint32_t backend, device, required, reserved;

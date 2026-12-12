@@ -159,31 +159,60 @@ static int enter(void) {
 static int leave(int result){SignalSema(lock);return result;}
 #if NP_STATE_MENU
 static int state_writer=-1;
-static char state_paths[8][88];
+enum { LEGACY_STATE_PAIRS=8, STATE_PATHS=LEGACY_STATE_PAIRS+2*NP_FILE_STATE_SLOTS };
+static char state_paths[STATE_PATHS][88];
 
 static int state_slot(unsigned unit,const char *name) {
-    if(unit!=1 || !name || strncmp(name,NP_FILE_STATE_SLOT0,sizeof(NP_FILE_STATE_SLOT0)-2))return -1;
-    const char *slot=name+sizeof(NP_FILE_STATE_SLOT0)-2;
-    return slot[0]>='0' && slot[0]<='7' && !slot[1]?slot[0]-'0':-1;
+    if(unit!=1 || !name)return -1;
+    size_t n=sizeof(NP_FILE_STATE_SLOT0)-2;
+    if(!strncmp(name,NP_FILE_STATE_SLOT0,n))
+        return name[n]>='0' && name[n]<='7' && !name[n+1]?name[n]-'0':-1;
+    n=sizeof(NP_FILE_STATE_SLOT_PAIR)-3;
+    if(strncmp(name,NP_FILE_STATE_SLOT_PAIR,n) || name[n]<'0' || name[n]>='0'+(int)NP_FILE_STATE_SLOTS ||
+       (name[n+1]!='0' && name[n+1]!='1') || name[n+2])return -1;
+    return LEGACY_STATE_PAIRS+2*(name[n]-'0')+name[n+1]-'0';
 }
 
-static int state_bind(const unsigned char *identity,unsigned discs) {
-    if(state_paths[0][0])return -EBUSY;
+static void state_path(char *path,const unsigned char *identity,unsigned slot,unsigned copy) {
     static const char prefix[]="/POPS/STATE-";
     static const char hex[]="0123456789abcdef";
     const size_t root_bytes=strlen(save_root);
-    if(root_bytes+sizeof(prefix)-1+64+3>sizeof(state_paths[0]))return -ENAMETOOLONG;
-    for(unsigned slot=0;slot<discs*2;++slot) {
-        char *p=state_paths[slot];
-        memcpy(p,save_root,root_bytes);p+=root_bytes;
-        memcpy(p,prefix,sizeof(prefix)-1);p+=sizeof(prefix)-1;
-        for(unsigned i=0;i<32;++i) {
-            const unsigned char byte=identity[(slot/2)*32+i];
-            *p++=hex[byte>>4];*p++=hex[byte&15];
-        }
-        *p++='.';*p++=(char)('0'+slot%2);*p=0;
+    memcpy(path,save_root,root_bytes);path+=root_bytes;
+    memcpy(path,prefix,sizeof(prefix)-1);path+=sizeof(prefix)-1;
+    for(unsigned i=0;i<32;++i) {
+        *path++=hex[identity[i]>>4];*path++=hex[identity[i]&15];
     }
+    if(slot<NP_FILE_STATE_SLOTS){*path++='-';*path++=(char)('1'+slot);}
+    *path++='.';*path++=(char)('0'+copy);*path=0;
+}
+
+static int state_bind(const NpFileStateBinding *binding) {
+    if(state_paths[0][0])return -EBUSY;
+    if(!binding->count || binding->count>4)return -EINVAL;
+    if(strlen(save_root)+sizeof("/POPS/STATE-")+64+4>sizeof(state_paths[0]))return -ENAMETOOLONG;
+    for(unsigned i=0;i<binding->count*2;++i)
+        state_path(state_paths[i],binding->discs[i/2],NP_FILE_STATE_SLOTS,i%2);
+    for(unsigned i=0;i<2*NP_FILE_STATE_SLOTS;++i)
+        state_path(state_paths[LEGACY_STATE_PAIRS+i],binding->game,i/2,i%2);
     return 0;
+}
+
+/* An interrupted append is invisible to the picker. Load checks the full
+ * checksum on the EE before changing guest state. */
+static int state_committed(int fd) {
+    uint32_t commit;
+    s64 end=iomanX_lseek64(fd,0,2);
+    if(end<0)return (int)end;
+    if(end<4)return -EINVAL;
+    s64 position=iomanX_lseek64(fd,end-4,0);
+    if(position<0)return (int)position;
+    if(position!=end-4)return -EIO;
+    int read=iomanX_read(fd,&commit,sizeof(commit));
+    if(read<0)return read;
+    if(read!=sizeof(commit))return -EINVAL;
+    position=iomanX_lseek64(fd,0,0);
+    if(position!=0)return position<0?(int)position:-EIO;
+    return commit==NP_FILE_STATE_COMMIT?0:-EINVAL;
 }
 #endif
 static int path(unsigned unit,const char *name,char out[NP_FILE_PATH_BYTES+8]) {
@@ -314,7 +343,7 @@ static int execute_bridge_open(iop_file_t *f,const char *name,int flags,int mode
         int backup_flags=FIO_O_WRONLY|FIO_O_CREAT|FIO_O_TRUNC;
         if(f->unit!=1 || (
 #if NP_STATE_MENU
-           state_slot(f->unit,name)<0 &&
+           state_slot(f->unit,name)<LEGACY_STATE_PAIRS &&
 #endif
            strcmp(name,"/ps1emu/card0.bak") && strcmp(name,"/ps1emu/card1.bak")) ||
            (flags!=backup_flags && flags!=(FIO_O_RDWR|FIO_O_CREAT|FIO_O_TRUNC)))return -EROFS;
@@ -336,6 +365,12 @@ static int execute_bridge_open(iop_file_t *f,const char *name,int flags,int mode
     int fd=iomanX_open(target,flags,mode);
     if(fd>=0) {
         if(fd>INT_MAX/2-1){iomanX_close(fd);return leave(-EOVERFLOW);}
+#if NP_STATE_MENU
+        if(!writing && state_slot(f->unit,name)>=LEGACY_STATE_PAIRS) {
+            e=state_committed(fd);
+            if(e<0){iomanX_close(fd);return leave(e);}
+        }
+#endif
 #if NP_CD_SWAP
         if(f->unit==0 && disc_set.count) {
             unsigned slot;const NpFileDiscEntry *entry=NULL;iox_stat_t st;
@@ -616,9 +651,9 @@ static int execute_bridge_rename(iop_file_t *f,const char *old,const char *newna
 static int execute_bridge_devctl(iop_file_t *f,const char *name,int cmd,void *arg,unsigned arglen,void *buffer,unsigned size) {
 #if NP_STATE_MENU
     if((unsigned)cmd==NP_FILE_CTL_STATE_BIND) {
-        if(f->unit!=1 || !name || *name || !arg || !arglen || arglen%32 || arglen>128 || size)return -EINVAL;
+        if(f->unit!=1 || !name || *name || !arg || arglen!=sizeof(NpFileStateBinding) || size)return -EINVAL;
         int error=enter();
-        return error?error:leave(state_bind(arg,arglen/32));
+        return error?error:leave(state_bind(arg));
     }
 #endif
 #if NP_IGR_DISPLAY_MENU

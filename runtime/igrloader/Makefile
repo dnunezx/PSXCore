@@ -19,7 +19,7 @@ ifeq ($(NP_IGR_DISPLAY_MENU),1)
 EE_OBJS += display.o display_hook.o
 endif
 ifeq ($(NP_STATE_MENU),1)
-EE_OBJS += state_probe.o state_hooks.o state_wait.o
+EE_OBJS += state_probe.o state_hooks.o state_wait.o menu_preview.o
 STATE_FLAGS = -DNP_STATE_MENU=1 -DNP_IGR_WAIT=1 -DNP_AUDIO_GAP_DECLICK=$(NP_AUDIO_GAP_DECLICK) -DNP_STATE_MENU_TEST_INPUT=$(NP_STATE_MENU_TEST_INPUT)
 state_probe.o: ../state_probe.c ../state_probe.h igrloader_config.h
 	$(EE_CC) $(EE_CFLAGS) $(EE_INCS) $(STATE_FLAGS) -Wno-unused-function -fno-jump-tables -fno-builtin -fno-tree-loop-distribute-patterns -c $< -o $@
@@ -53,6 +53,10 @@ menu.o: menu_display_art.h display.h
 endif
 ifeq ($(IGR_STATE_MENU),1)
 menu.o: menu_state_art.h ../state_probe.h
+endif
+ifeq ($(NP_STATE_MENU),1)
+menu.o: menu_slots_art.h ../../include/psxcore_file.h
+menu_preview.o: ../state_probe.h ../../include/psxcore_file.h
 endif
 display.o menu.o: ../../include/psxcore_display.h
 display.o: display.c display.h
