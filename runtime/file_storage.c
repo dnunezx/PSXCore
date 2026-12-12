@@ -981,13 +981,89 @@ static void state_disc_identity(const NpFileLaunchRequest *request,unsigned char
 #endif
 
 #if NP_STATE_MENU
-int np_file_state_menu_identity(const NpFileLaunchRequest *request,unsigned char identity[32]) {
-    /* Match the tested single-disc image independently of its library name. */
-    if(np_file_probe_only || np_file_disc_set_selected() ||
-       request->disc.backend!=NP_FILE_BACKEND_USB || request->saves.backend!=NP_FILE_BACKEND_USB ||
-       strcmp(mounted,"mass0:") || strcmp(save_mounted,mounted) || !state_is_rayman(request))return 0;
-    state_disc_identity(request,identity);
+static int hash_cue_state_image(const char *path,const NpFileLaunchRequest *request,NpSha256 *hash) {
+    static const NpCueIo io={cue_open_backing,cue_close_backing,cue_seek_backing,cue_read_backing};
+    NpCue *cue=malloc(sizeof(*cue));
+    if(!cue)return 0;
+    const char *error=np_cue_open(cue,path,&io,(void *)request);
+    int matched=0;
+    if(!error) {
+        matched=cue->image_bytes==request->image_bytes &&
+            !memcmp(cue->identity,cue_layout_identity,sizeof(cue_layout_identity));
+        _Alignas(64) unsigned char sample[2048];
+        const uint32_t span=cue->image_bytes-sizeof(sample);
+        for(unsigned i=1;i<=4 && matched;++i) {
+            const uint32_t offset=(span/4*i)&~UINT32_C(2047);
+            matched=np_cue_read(cue,offset,sample,sizeof(sample))==sizeof(sample);
+            if(matched)np_sha256_update(hash,sample,sizeof(sample));
+        }
+        if(np_cue_close(cue)<0)matched=0;
+    }
+    free(cue);
+    return matched;
+}
+
+int np_file_state_menu_identity(const NpFileLaunchRequest *r,NpStateMenuIdentity *identity) {
+#if !NP_STATE_MENU_MULTI_DISC
+    if(np_file_disc_set_selected())return 0;
+#endif
+    if(np_file_probe_only || !mounted[0] || !save_mounted[0] ||
+       r->image_bytes<NP_FILE_HEADER_HASH_BYTES || r->image_bytes>UINT32_MAX)return 0;
+    NpSha256 hash;
+    np_sha256_init(&hash);
+    np_sha256_update(&hash,r->header_sha1,sizeof(r->header_sha1));
+    np_sha256_update(&hash,&r->image_bytes,sizeof(r->image_bytes));
+    np_sha256_update(&hash,r->serial,sizeof(r->serial));
+    np_sha256_update(&hash,r->disc_sha256,sizeof(r->disc_sha256));
+    char path[NP_FILE_PATH_BYTES+8];
+    if(join(path,sizeof(path),mounted,r->disc_path))return 0;
+    if(np_cue_filename(r->disc_path)) {
+        if(!cue_layout_measured || !hash_cue_state_image(path,r,&hash))return 0;
+        np_sha256_update(&hash,cue_layout_identity,sizeof(cue_layout_identity));
+        /* Path identity distinguishes CUE sets whose measured track layouts match. */
+        np_sha256_update(&hash,r->disc_path,strlen(r->disc_path));
+    } else {
+        const int fd=fileXioOpen(path,FIO_O_RDONLY,0);
+        if(fd<0)return 0;
+        _Alignas(64) unsigned char sample[2048];
+        const uint32_t span=(uint32_t)(r->image_bytes-sizeof(sample));
+        int result=image_device(fd,r);
+        for(unsigned i=1;i<=4 && !result;++i) {
+            const uint32_t offset=(span/4*i)&~UINT32_C(2047);
+            result=read_at(fd,offset,sample,sizeof(sample));
+            if(!result)np_sha256_update(&hash,sample,sizeof(sample));
+        }
+        const int closed=fileXioClose(fd);
+        if(result || closed<0)return 0;
+    }
+    np_sha256_final(&hash,identity->key);
+    state_disc_identity(r,identity->legacy_key);
+    identity->rayman=state_is_rayman(r);
+    identity->legacy_slot=identity->rayman && !strcmp(mounted,"mass0:") && !strcmp(save_mounted,mounted);
     return 1;
+}
+
+int np_file_state_menu_bind(NpStateMenuIdentity *identity) {
+    identity->discs=1;
+    memset(identity->disc_keys,0,sizeof(identity->disc_keys));
+    memcpy(identity->disc_keys[0],identity->key,sizeof(identity->key));
+#if NP_CD_SWAP
+    if(np_file_disc_set_selected()) {
+        if(launch_disc_set.count<2 || launch_disc_set.count>4)return 0;
+        identity->discs=launch_disc_set.count;
+        identity->rayman=identity->legacy_slot=0;
+        for(unsigned i=0;i<identity->discs;++i) {
+            const NpFileDiscEntry *entry=&launch_disc_set.entries[i];
+            NpSha256 hash;
+            np_sha256_init(&hash);
+            np_sha256_update(&hash,launch_disc_set.disc_volume,sizeof(launch_disc_set.disc_volume));
+            np_sha256_update(&hash,entry,sizeof(*entry));
+            np_sha256_final(&hash,identity->disc_keys[i]);
+        }
+    }
+#endif
+    return fileXioDevctl("pfs1:",NP_FILE_CTL_STATE_BIND,identity->disc_keys,
+        identity->discs*sizeof(identity->disc_keys[0]),NULL,0)>=0;
 }
 #endif
 

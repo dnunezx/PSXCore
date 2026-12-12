@@ -157,7 +157,44 @@ static int enter(void) {
     return 0;
 }
 static int leave(int result){SignalSema(lock);return result;}
+#if NP_STATE_MENU
+static int state_writer=-1;
+static char state_paths[8][88];
+
+static int state_slot(unsigned unit,const char *name) {
+    if(unit!=1 || !name || strncmp(name,NP_FILE_STATE_SLOT0,sizeof(NP_FILE_STATE_SLOT0)-2))return -1;
+    const char *slot=name+sizeof(NP_FILE_STATE_SLOT0)-2;
+    return slot[0]>='0' && slot[0]<='7' && !slot[1]?slot[0]-'0':-1;
+}
+
+static int state_bind(const unsigned char *identity,unsigned discs) {
+    if(state_paths[0][0])return -EBUSY;
+    static const char prefix[]="/POPS/STATE-";
+    static const char hex[]="0123456789abcdef";
+    const size_t root_bytes=strlen(save_root);
+    if(root_bytes+sizeof(prefix)-1+64+3>sizeof(state_paths[0]))return -ENAMETOOLONG;
+    for(unsigned slot=0;slot<discs*2;++slot) {
+        char *p=state_paths[slot];
+        memcpy(p,save_root,root_bytes);p+=root_bytes;
+        memcpy(p,prefix,sizeof(prefix)-1);p+=sizeof(prefix)-1;
+        for(unsigned i=0;i<32;++i) {
+            const unsigned char byte=identity[(slot/2)*32+i];
+            *p++=hex[byte>>4];*p++=hex[byte&15];
+        }
+        *p++='.';*p++=(char)('0'+slot%2);*p=0;
+    }
+    return 0;
+}
+#endif
 static int path(unsigned unit,const char *name,char out[NP_FILE_PATH_BYTES+8]) {
+#if NP_STATE_MENU
+    const int slot=state_slot(unit,name);
+    if(slot>=0) {
+        if(!state_paths[slot][0])return -EACCES;
+        strcpy(out,state_paths[slot]);
+        return 0;
+    }
+#endif
     char relative[NP_FILE_PATH_BYTES];
 #if NP_CD_SWAP
     if(disc_set.count) {
@@ -275,7 +312,11 @@ static int execute_bridge_open(iop_file_t *f,const char *name,int flags,int mode
          * for its backup, although it only writes. Keep the backing descriptor
          * write-only and admit this exact mode only for the two backups. */
         int backup_flags=FIO_O_WRONLY|FIO_O_CREAT|FIO_O_TRUNC;
-        if(f->unit!=1 || (strcmp(name,"/ps1emu/card0.bak") && strcmp(name,"/ps1emu/card1.bak")) ||
+        if(f->unit!=1 || (
+#if NP_STATE_MENU
+           state_slot(f->unit,name)<0 &&
+#endif
+           strcmp(name,"/ps1emu/card0.bak") && strcmp(name,"/ps1emu/card1.bak")) ||
            (flags!=backup_flags && flags!=(FIO_O_RDWR|FIO_O_CREAT|FIO_O_TRUNC)))return -EROFS;
         flags=backup_flags;
     } else if(flags!=FIO_O_RDONLY)return -EROFS;
@@ -310,6 +351,9 @@ static int execute_bridge_open(iop_file_t *f,const char *name,int flags,int mode
         f->privdata=(void *)(((uintptr_t)(fd+1)<<1)|(unsigned)writing);
         if(f->unit==0 && !strcmp(bindings[0].driver,"usb"))disc_read_open(fd);
         if(writing)++writers;
+#if NP_STATE_MENU
+        if(writing && state_slot(f->unit,name)>=0)state_writer=fd;
+#endif
     }
     return leave(fd<0?fd:0);
 }
@@ -331,11 +375,20 @@ static int execute_bridge_close(iop_file_t *f) {
         return leave(np_cue_close(cue_image));
     }
     int writing=writable_handle(f);
+#if NP_STATE_MENU
+    int state_write=writing && backing_fd(f)==state_writer;
+#endif
     DiscReadState *state=disc_read_state(backing_fd(f));
     int result=iomanX_close(backing_fd(f));
     if(state)state->used=0;
     f->privdata=NULL;
     if(writing && writers)--writers;
+#if NP_STATE_MENU
+    if(state_write) {
+        state_writer=-1;
+        return leave(result<0?result:flush());
+    }
+#endif
     if(writing && result<0)save_failed=1;
     if(!connected() && result>=0)result=-ENODEV;
     return leave(result);
@@ -369,7 +422,11 @@ static int execute_bridge_write(iop_file_t *f,void *p,int n) {
     int e=enter();if(e)return e;
     if(save_failed)return leave(-EIO);
     int result=iomanX_write(backing_fd(f),p,n);
-    if(result!=n)save_failed=1;
+    if(result!=n
+#if NP_STATE_MENU
+       && backing_fd(f)!=state_writer
+#endif
+       )save_failed=1;
     if((n && !result) || result>n)result=-EIO;
     return leave(result);
 }
@@ -557,6 +614,13 @@ static int execute_bridge_rename(iop_file_t *f,const char *old,const char *newna
 #include "display_profile.h"
 #endif
 static int execute_bridge_devctl(iop_file_t *f,const char *name,int cmd,void *arg,unsigned arglen,void *buffer,unsigned size) {
+#if NP_STATE_MENU
+    if((unsigned)cmd==NP_FILE_CTL_STATE_BIND) {
+        if(f->unit!=1 || !name || *name || !arg || !arglen || arglen%32 || arglen>128 || size)return -EINVAL;
+        int error=enter();
+        return error?error:leave(state_bind(arg,arglen/32));
+    }
+#endif
 #if NP_IGR_DISPLAY_MENU
     if((unsigned)cmd>=NP_FILE_CTL_DISPLAY_LOAD && (unsigned)cmd<=NP_FILE_CTL_DISPLAY_USE_LIBRARY) {
         if(f->unit!=1 || !name || *name)return -EINVAL;

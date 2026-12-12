@@ -1,5 +1,6 @@
 /* Opt-in checkpoint for the synthetic PS1 test disc. */
 #include "state_probe.h"
+#include "psxcore_file.h"
 #include <stddef.h>
 #ifndef NEWLIB_PORT_AWARE
 #define NEWLIB_PORT_AWARE
@@ -56,7 +57,7 @@ enum {
     EVENT_FREE=0x00502e94, EVENT_HEAD=0x00502e98, EVENT_DISPATCH=0x00502ea0,
     EVENT_POOL=0x005032c8, EVENT_COUNT=64, EVENT_SIZE=24,
     PS1_I_STAT=0x00502eb0, PS1_I_MASK=0x00502eb4, PS1_CD_IRQ=4,
-    TIMER2_BASE=0x00506d70, TIMER2_EVENT=TIMER2_BASE+24, TIMER2_LINE=6,
+    TIMER0_BASE=0x00506d30, TIMER2_BASE=0x00506d70, TIMER2_EVENT=TIMER2_BASE+24, TIMER2_LINE=6,
     TIMER2_IRQ=1u<<TIMER2_LINE, TIMER2_CALLBACK=0x20afc8,
     TIMER2_SHIFT=3, TIMER2_ONESHOT_TARGET_DIV8=0x218,
     DMA_CHANNELS=0x00506c08, DMA_GPU_REGS=0x00506c28, DMA_GPU_CHCR=DMA_GPU_REGS+8,
@@ -174,6 +175,9 @@ static volatile NpTestAudioObservation *const audio_trace=(void *)(AUDIO_CAPTURE
 #if NP_STATE_MENU
 static volatile uint32_t *menu_audio_records PROBE_DATA;
 static volatile uint32_t *menu_dma_raster_cost PROBE_DATA;
+static NpStateMenuIdentity menu_identity PROBE_DATA;
+static NpStateMenuDiscSlot menu_current_disc PROBE_DATA;
+static unsigned library_active_disc PROBE_DATA;
 #define np_audio_records menu_audio_records
 #define np_dma_raster_cost (*menu_dma_raster_cost)
 #elif NP_AUDIO_GAP_DECLICK
@@ -723,6 +727,16 @@ static const char events_filename[] PROBE_FILE_RODATA="mass0:/POPS/NPEVENTS.BIN"
 #if NP_STATE_MENU
 static const char rayman_filename[] PROBE_FILE_RODATA="mass0:/POPS/RAYSTATE.BIN";
 static const char rayman_bench_filename[] PROBE_FILE_RODATA="mass0:/POPS/NPBENCH.BIN";
+#define LIBRARY_SLOT_PATH "pfs1:" NP_FILE_STATE_SLOT0
+typedef struct { uint32_t registers[6],delay; } NpLibraryCounter;
+typedef struct {
+    uint32_t irq_status,irq_mask,dma_priority,dma_interrupt;
+    uint32_t dma[7][3];
+    NpLibraryCounter counters[3];
+} NpLibraryDeviceState;
+typedef struct { NpStateFileHeader format; uint32_t generation; } NpLibraryHeader;
+static NpLibraryDeviceState library_devices PROBE_DATA;
+static unsigned library_loaded PROBE_DATA;
 #else
 static const char rayman_filename[] PROBE_FILE_RODATA="mass0:/POPS/NPBENCH.BIN";
 #endif
@@ -742,12 +756,14 @@ typedef struct {
 volatile NpRaymanProbe np_state_rayman_probe PROBE_REAL_DATA;
 
 #if NP_STATE_MENU
-BENCH_CODE void np_state_menu_bind(const unsigned char disc_identity[32],
-    volatile uint32_t *audio_records,volatile uint32_t *dma_raster_cost) {
+BENCH_CODE void np_state_menu_bind(const NpStateMenuIdentity *identity,
+    volatile uint32_t *audio_records,volatile uint32_t *dma_raster_cost,NpStateMenuDiscSlot current_disc) {
+    copy_words((uint32_t *)&menu_identity,(const uint32_t *)identity,sizeof(menu_identity)/4);
     for(unsigned i=0;i<sizeof(np_state_file_disc_sha256);++i)
-        np_state_file_disc_sha256[i]=disc_identity[i];
+        np_state_file_disc_sha256[i]=identity->legacy_key[i];
     menu_audio_records=audio_records;
     menu_dma_raster_cost=dma_raster_cost;
+    menu_current_disc=current_disc;
     np_state_file_enabled=2;
 }
 #endif
@@ -767,7 +783,7 @@ BENCH_CODE int np_state_bench_menu_request(unsigned command) {
 }
 #endif
 
-PROBE_REAL_CODE int np_state_probe_pad(unsigned char *first,unsigned char *second,unsigned port) {
+PROBE_REAL_CODE void np_state_menu_sample_pad(unsigned char *first,unsigned char *second,unsigned port) {
     if(np_state_file_enabled==2 && !port) {
 #if !NP_STATE_MENU || NP_STATE_MENU_TEST_INPUT
         const uint32_t buttons=np_state_rayman_probe.pad_buttons&0xffffu;
@@ -784,6 +800,10 @@ PROBE_REAL_CODE int np_state_probe_pad(unsigned char *first,unsigned char *secon
             np_state_rayman_probe.game_scanout_mode=WORD(GS_SCANOUT_MODE);
 #endif
     }
+}
+
+PROBE_REAL_CODE int np_state_probe_pad(unsigned char *first,unsigned char *second,unsigned port) {
+    np_state_menu_sample_pad(first,second,port);
     return ((int (*)(unsigned char *,unsigned char *))(uintptr_t)0x2289e0u)(first,second);
 }
 static int (*const file_open)(const char *,int,int)=(void *)0x231358u;
@@ -959,6 +979,192 @@ static PROBE_FILE_CODE int load_checkpoint_file(unsigned kind) {
     np_state_file_observation.stage=4;
     return 0;
 }
+
+#if NP_STATE_MENU
+static PROBE_CODE int library_timer_event(uint32_t address,uint32_t event) {
+    return !event || (valid_event(event) && WORD(event+12)==TIMER2_CALLBACK &&
+           WORD(event+16)==address && event_pending(event));
+}
+
+static PROBE_CODE int capture_library_devices(void) {
+    library_devices.irq_status=WORD(PS1_I_STAT);
+    library_devices.irq_mask=WORD(PS1_I_MASK);
+    library_devices.dma_priority=WORD(DMA_DPCR);
+    library_devices.dma_interrupt=WORD(DMA_DICR);
+    for(unsigned i=0;i<7;++i)
+        copy_words(library_devices.dma[i],(const volatile uint32_t *)(uintptr_t)(DMA_CHANNELS+i*16),3);
+    const uint32_t now=event_now();
+    for(unsigned i=0;i<3;++i) {
+        const uint32_t address=TIMER0_BASE+i*32,event=WORD(address+24);
+        if(!library_timer_event(address,event) || WORD(address+28)!=TIMER2_LINE-2+i)return 0;
+        NpLibraryCounter *counter=&library_devices.counters[i];
+        copy_words(counter->registers,(const volatile uint32_t *)(uintptr_t)address,6);
+        counter->registers[4]-=now;
+        counter->delay=UINT32_MAX;
+        if(event) {
+            const int32_t delay=(int32_t)(WORD(event+8)-now);
+            counter->delay=delay<2?2u:(uint32_t)delay;
+        }
+    }
+    return 1;
+}
+
+static PROBE_CODE void cancel_library_timers(const uint32_t timers[3]) {
+    for(unsigned i=0;i<3;++i)if(timers[i])cancel_event(timers[i]);
+}
+
+static PROBE_CODE int prepare_library_timers(uint32_t timers[3]) {
+    for(unsigned i=0;i<3;++i) {
+        const uint32_t address=TIMER0_BASE+i*32;
+        if(!library_timer_event(address,WORD(address+24)) || WORD(address+28)!=TIMER2_LINE-2+i)return 0;
+    }
+    for(unsigned i=0;i<3;++i) {
+        const uint32_t delay=library_devices.counters[i].delay;
+        if(delay==UINT32_MAX)continue;
+        timers[i]=schedule_event(delay,TIMER2_CALLBACK,TIMER0_BASE+i*32);
+        if(!timers[i]) {
+            cancel_library_timers(timers);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static PROBE_CODE void restore_library_devices(const uint32_t timers[3]) {
+    WORD(PS1_I_STAT)=library_devices.irq_status;
+    WORD(PS1_I_MASK)=library_devices.irq_mask;
+    WORD(DMA_DPCR)=library_devices.dma_priority;
+    WORD(DMA_DICR)=library_devices.dma_interrupt;
+    for(unsigned i=0;i<7;++i)
+        copy_words((volatile uint32_t *)(uintptr_t)(DMA_CHANNELS+i*16),library_devices.dma[i],3);
+    const uint32_t now=event_now();
+    for(unsigned i=0;i<3;++i) {
+        const uint32_t address=TIMER0_BASE+i*32, old=WORD(address+24);
+        if(old)cancel_event(old);
+        const NpLibraryCounter *counter=&library_devices.counters[i];
+        copy_words((volatile uint32_t *)(uintptr_t)address,counter->registers,6);
+        WORD(address+16)=now+counter->registers[4];
+        WORD(address+24)=timers[i];
+    }
+}
+
+static PROBE_FILE_CODE void library_header(NpLibraryHeader *header,unsigned generation) {
+    checkpoint_file_header(&header->format,STATE_RAYMAN);
+    header->format.version=2;
+    header->format.audio_flags=NP_AUDIO_GAP_DECLICK;
+    header->format.core_bytes+=sizeof(library_devices);
+    for(unsigned i=0;i<sizeof(header->format.disc_sha256);++i)
+        header->format.disc_sha256[i]=menu_identity.disc_keys[library_active_disc][i];
+    header->generation=generation;
+}
+
+static PROBE_FILE_CODE int library_payload(int fd,unsigned writing,uint32_t *checksum) {
+    int result=checkpoint_file_payload(fd,writing,0,checksum);
+    if(!result)result=move_file_words(fd,&library_devices,sizeof(library_devices),writing,checksum);
+    return result;
+}
+
+static PROBE_FILE_CODE int library_valid_payload(void) {
+    const uint32_t pc=checkpoint->cpu[0], ring=WORD(PCM_RING_POINTER)&0x0fffffffu;
+    if(pc<0x80010000u || pc>=0x80200000u || (pc&3u) || checkpoint->pcm_pointer ||
+       !valid_pcm_address(ring) || checkpoint->pcm_cursor[0]>=PCM_RING_FRAMES ||
+       checkpoint->pcm_cursor[1]>=PCM_RING_FRAMES || checkpoint->pcm_cursor[2]>PCM_RING_FRAMES ||
+       (checkpoint->pcm_cursor[0]+checkpoint->pcm_cursor[2])%PCM_RING_FRAMES!=checkpoint->pcm_cursor[1])return 0;
+    for(unsigned i=0;i<4;++i)
+        if(checkpoint->display_commands[i]>>24!=(i==0?8u:i+4u))return 0;
+    for(unsigned i=0;i<7;++i)if(library_devices.dma[i][2]&DMA_BUSY)return 0;
+    for(unsigned i=0;i<3;++i) {
+        const uint32_t delay=library_devices.counters[i].delay;
+        if(delay!=UINT32_MAX && (delay<2 || delay>INT32_MAX))return 0;
+        if(library_devices.counters[i].registers[5]>=32u)return 0;
+    }
+    return !((library_devices.irq_status|library_devices.irq_mask)&~0x7ffu);
+}
+
+/* Return a complete generation, zero for an absent or incomplete slot, or
+ * an I/O error when we cannot tell whether an existing slot is readable. */
+static PROBE_FILE_CODE int read_library_slot(unsigned slot,uint32_t *generation) {
+    *generation=0;
+    char path[]=LIBRARY_SLOT_PATH;
+    path[sizeof(path)-2]=(char)('0'+library_active_disc*2+slot);
+    const int fd=file_open(path,FIO_O_RDONLY,0);
+    if(fd<0)return fd==-2 || fd==-4 ? 0 : -15;
+    NpLibraryHeader header,expected;
+    uint32_t checksum=2166136261u;
+    int result=move_file_words(fd,&header,sizeof(header),0,&checksum);
+    if(!result) {
+        library_header(&expected,header.generation);
+        const StateFileWord *const a=(const void *)&header,*const b=(const void *)&expected;
+        for(unsigned i=0;i<sizeof(header)/4;++i)if(a[i]!=b[i])result=-16;
+        if(!header.generation)result=-16;
+    }
+    if(!result)result=library_payload(fd,0,&checksum);
+    NpStateFileFooter footer;
+    if(!result)result=move_file_words(fd,&footer,sizeof(footer),0,NULL);
+    const int transfer_failed=result==-15 && np_state_file_observation.io_result<0;
+    if(!result) {
+        const int tail=file_read(fd,(void *)(FILE_TRANSFER_BUFFER|0x20000000u),1);
+        if(tail<0)result=-15;
+        else if(tail || footer.checksum!=checksum || footer.commit!=STATE_FILE_COMMIT || !library_valid_payload())result=-16;
+    } else if(!transfer_failed)result=-16;
+    const int closed=file_close(fd);
+    if(closed<0 || result==-15)return -15;
+    if(!result)*generation=header.generation;
+    return 0;
+}
+
+static PROBE_FILE_CODE int library_slots(uint32_t generations[2],int writing) {
+    const int first=read_library_slot(0,&generations[0]);
+    const int second=read_library_slot(1,&generations[1]);
+    if(writing && (first || second))return -15;
+    if(!generations[0] && !generations[1])return first || second ? -15 : -1;
+    if(!generations[0])return 1;
+    if(!generations[1])return 0;
+    return (int32_t)(generations[1]-generations[0])>0?1:0;
+}
+
+static PROBE_FILE_CODE int save_library_slot(unsigned slot,uint32_t generation) {
+    NpLibraryHeader header;
+    library_header(&header,generation);
+    NpStateFileFooter footer={2166136261u,STATE_FILE_COMMIT};
+    char path[]=LIBRARY_SLOT_PATH;
+    path[sizeof(path)-2]=(char)('0'+library_active_disc*2+slot);
+    const int fd=file_open(path,FIO_O_WRONLY|FIO_O_CREAT|FIO_O_TRUNC,0666);
+    if(fd<0)return -15;
+    int result=move_file_words(fd,&header,sizeof(header),1,&footer.checksum);
+    const uint32_t ring=checkpoint->pcm_pointer;
+    checkpoint->pcm_pointer=0;
+    if(!result)result=library_payload(fd,1,&footer.checksum);
+    checkpoint->pcm_pointer=ring;
+    if(!result)result=move_file_words(fd,&footer,sizeof(footer),1,NULL);
+    const int closed=file_close(fd);
+    if(result || closed<0)return -15;
+    np_state_file_observation.bytes=sizeof(header)+header.format.core_bytes+header.format.vram_bytes+sizeof(footer);
+    np_state_file_observation.checksum=footer.checksum;
+    np_state_file_observation.stage=2;
+    return NP_STATE_TEST_OK;
+}
+
+static PROBE_FILE_CODE int load_library_checkpoint(void) {
+    uint32_t generations[2];
+    np_state_file_observation.stage=3;
+    const int latest=library_slots(generations,0);
+    library_loaded=0;
+    if(latest<0)
+        return latest==-1 && menu_identity.legacy_slot ? load_checkpoint_file(STATE_RAYMAN) : -15;
+    if(latest==0) {
+        /* Reading slot 1 may have overwritten the payload in memory. */
+        uint32_t checked;
+        if(read_library_slot(0,&checked) || checked!=generations[0])return -15;
+    }
+    checkpoint->pcm_pointer=WORD(PCM_RING_POINTER)&0x0fffffffu;
+    audio_observation_enabled=0;
+    slot_type=NP_STATE_TEST_SAVE_RAYMAN;
+    library_loaded=1;
+    np_state_file_observation.stage=4;
+    return 0;
+}
+#endif
 
 static PROBE_CODE int capture_audio(void) {
     const unsigned enabled=lock_pcm();
@@ -1184,6 +1390,10 @@ static __attribute__((section("._psxcore_state_probe.text"),noinline)) int resto
      * title screen and gameplay can share the same wait routine. */
     if(command!=NP_STATE_TEST_LOAD_RAYMAN && later_pc==checkpoint->cpu[0])return -5;
     if((WORD(PCM_RING_POINTER)&0x0fffffffu)!=checkpoint->pcm_pointer)return -8;
+#if NP_STATE_MENU
+    uint32_t library_timers[3]={0,0,0};
+    if(library_loaded && !prepare_library_timers(library_timers))return -11;
+#endif
     const uint32_t disabled=WORD(GPU_STATUS)&GPU_DISPLAY_DISABLED;
     const uint32_t blend=BYTE(GS_PMODE_ALPHA)!=0;
     DISPLAY_OBSERVATION->armed=0;
@@ -1195,6 +1405,9 @@ static __attribute__((section("._psxcore_state_probe.text"),noinline)) int resto
     }
     if(!graphics)graphics=restore_display();
     if(graphics) {
+#if NP_STATE_MENU
+        if(library_loaded)cancel_library_timers(library_timers);
+#endif
         DISPLAY_OBSERVATION->armed=0;
         if(!set_display_disabled(disabled) && !wait_gpu_word(GPU_CONTROL_PENDING,UINT32_MAX,0))
             set_native_scanout_blend(&blend);
@@ -1224,6 +1437,9 @@ static __attribute__((section("._psxcore_state_probe.text"),noinline)) int resto
         const int dma=restore_pending_dma();
         if(dma)return dma;
     }
+#if NP_STATE_MENU
+    if(library_loaded)restore_library_devices(library_timers);
+#endif
     COPY_TO(cpu,PS1_CPU);
     if(command==NP_STATE_TEST_LOAD_RAYMAN) {
         np_state_rayman_probe.saved_pc=checkpoint->cpu[0];
@@ -1281,6 +1497,9 @@ static BENCH_CODE int menu_checkpoint_ready(uint32_t command) {
     if(elapsed<4u || !BYTE(GS_PMODE_ALPHA) || WORD(GS_SCANOUT_MODE)!=probe->game_scanout_mode)return 0;
     /* Rayman's frame-wait loop is the verified restart point for this
      * optical image. Do not snapshot it midway through a guest I/O call. */
+#if NP_STATE_MENU
+    if(!menu_identity.rayman)return 1;
+#endif
     return command!=NP_STATE_TEST_SAVE_RAYMAN ||
            (WORD(PS1_CPU)==RAYMAN_FRAME_WAIT_PC &&
             WORD(PS1_RAM+RAYMAN_FRAME_WAIT_OFFSET)==RAYMAN_FRAME_WAIT_WORD);
@@ -1304,6 +1523,21 @@ static PROBE_REAL_CODE void rayman_probe_tick(void) {
         probe->admission=2;
         return;
     }
+#if NP_STATE_MENU
+    if(!menu_identity.rayman) {
+        uint32_t read,ack;
+        if(!scan_cd_events(&read,&ack) || read || ack) {
+            probe->admission=2;
+            return;
+        }
+    }
+    const int disc=menu_current_disc?menu_current_disc():0;
+    if(disc<0 || (unsigned)disc>=menu_identity.discs) {
+        probe->admission=2;
+        return;
+    }
+    library_active_disc=(unsigned)disc;
+#endif
     if(WORD(GPU_COMMAND_SOURCE)!=GPU_NO_LINK || WORD(GPU_TRANSFER_WORDS) ||
        WORD(GPU_CONTROL_PENDING) || (WORD(GPU_DISPLAY_DIRTY)&GPU_DISPLAY_DIRTY_MASK)) {
         probe->admission=3;
@@ -1321,13 +1555,32 @@ static PROBE_REAL_CODE void rayman_probe_tick(void) {
     if(stack>=NP_STATE_BUFFER_END && WORD(0x4f8b50u)<=NP_STATE_BUFFER_BASE) {
         probe->admission=0;
         if(command==NP_STATE_TEST_SAVE_RAYMAN) {
+#if NP_STATE_MENU
+            uint32_t generations[2];
+            const int latest=library_slots(generations,1);
+            if(latest<-1)result=-15;
+            else {
+                result=capture_library_devices()?capture(command):-11;
+                if(result==NP_STATE_TEST_OK) {
+                    probe->saved_pc=checkpoint->cpu[0];
+                    uint32_t next=latest<0?1:generations[latest]+1;
+                    np_state_file_observation.stage=1;
+                    result=save_library_slot(latest==0,next?next:1);
+                }
+            }
+#else
             result=capture(command);
             if(result==NP_STATE_TEST_OK) {
                 probe->saved_pc=checkpoint->cpu[0];
                 result=save_checkpoint_file(STATE_RAYMAN);
             }
+#endif
         } else {
+#if NP_STATE_MENU
+            result=load_library_checkpoint();
+#else
             result=load_checkpoint_file(STATE_RAYMAN);
+#endif
             if(!result)result=restore(command);
         }
     }
@@ -1342,6 +1595,12 @@ static PROBE_REAL_CODE void rayman_probe_tick(void) {
             if(np_igr_wait_once(512))break;
     }
 }
+
+#if NP_STATE_MENU
+PROBE_REAL_CODE void np_state_menu_disc_tick(void) {
+    if(np_state_rayman_probe.command)rayman_probe_tick();
+}
+#endif
 
 PROBE_DMA_CODE int np_state_probe_tick(void) {
     if(np_state_file_enabled==2) {

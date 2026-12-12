@@ -29,6 +29,8 @@
 #define NP_FILE_CTL_FLUSH 0x50584301u
 #define NP_FILE_CTL_STATUS 0x50584302u
 #define NP_FILE_CTL_CUE_CHECK 0x50584304u
+#define NP_FILE_CTL_STATE_BIND 0x50584305u
+#define NP_FILE_STATE_SLOT0 "/ps1emu/state0"
 /* The runtime uses the selected existing pair; frontends may provision cards. */
 typedef struct {
     uint32_t backend, device, required, reserved;

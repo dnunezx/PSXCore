@@ -7,7 +7,9 @@ int np_file_storage_init_pops(void);
 /* True only for an explicit, validated-path disc-set launch request. */
 int np_file_disc_set_selected(void);
 #if NP_STATE_MENU
-int np_file_state_menu_identity(const NpFileLaunchRequest *request,unsigned char identity[32]);
+#include "state_probe.h"
+int np_file_state_menu_identity(const NpFileLaunchRequest *request,NpStateMenuIdentity *identity);
+int np_file_state_menu_bind(NpStateMenuIdentity *identity);
 #endif
 const char *np_file_prepare(int argc,char **argv,NpFileLaunchRequest *out);
 const char *np_file_reopen(NpFileLaunchRequest *request);

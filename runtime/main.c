@@ -1007,8 +1007,8 @@ int main(int argc,char **argv) {
             file_launch?file_request.cards[1]:"hdd0:__common:/ps1emu/card1");
     }
 #if NP_STATE_MENU
-    unsigned char state_disc[32];
-    const int state_menu=file_launch && native && np_file_state_menu_identity(&file_request,state_disc);
+    NpStateMenuIdentity state_disc;
+    const int state_menu=file_launch && native && np_file_state_menu_identity(&file_request,&state_disc);
 #endif
     int tekken=!strcmp(mode,"hddlicensetekken\n");
     int hdd=mode[0]=='h',image=mode[0]!='s',probe=!strcmp(mode,"hdddisc\n");
@@ -1427,17 +1427,19 @@ int main(int argc,char **argv) {
 #if NP_STATE_MENU
     if(state_menu) {
         const uintptr_t entries[]={NP_STATE_MENU_EVENT_ADDR,NP_STATE_PROBE_PAD_ENTRY_ADDR,
-            NP_STATE_DISPLAY_VBLANK_ADDR,NP_STATE_MENU_BIND_ADDR,NP_STATE_BENCH_MENU_REQUEST_ADDR};
+            NP_STATE_DISPLAY_VBLANK_ADDR,NP_STATE_MENU_BIND_ADDR,NP_STATE_BENCH_MENU_REQUEST_ADDR,
+            NP_STATE_MENU_SAMPLE_PAD_ADDR,NP_STATE_MENU_DISC_TICK_ADDR};
         for(unsigned i=0;i<sizeof(entries)/sizeof(entries[0]);++i)
             if(entries[i]<NP_IGR_LOADER_ENTRY || entries[i]>=NP_IGR_LOADER_END || (entries[i]&3u)) {
                 error="state-menu-loader-layout";goto rejected;
             }
         const uint32_t heap_size=NP_STATE_BUFFER_BASE-NP_BOOT_RAM_END;
         const uint32_t old_event[]={0x0c0803a6u,0},new_event[]={0x0c000000u|(entries[0]>>2),0};
-        if(np_patch_add(&patch_set,0x200d74,old_event,new_event,sizeof(old_event)) ||
+        const int disc_set=np_file_disc_set_selected();
+        if((!disc_set && np_patch_add(&patch_set,0x200d74,old_event,new_event,sizeof(old_event))) ||
            queue_word(0x200184,0x3c050000,0x3c050000|(heap_size>>16)) ||
            queue_word(0x20018c,0x24a5ffff,0x34a50000|(heap_size&0xffff)) ||
-           queue_word(0x20c07c,0x0c08a278u,0x0c000000u|(entries[1]>>2)) ||
+           (!disc_set && queue_word(0x20c07c,0x0c08a278u,0x0c000000u|(entries[1]>>2))) ||
            queue_word(0x21cda4,0x0c08ba20u,0x0c000000u|(entries[2]>>2))) {
             error="state-menu-native-hooks";goto rejected;
         }
@@ -1600,12 +1602,22 @@ int main(int argc,char **argv) {
         }
 #endif
 #if NP_STATE_MENU
-        if(state_menu && np_file_state_menu_identity(&file_request,state_disc)) {
+        NpStateMenuIdentity reopened;
+        if(state_menu && np_file_state_menu_identity(&file_request,&reopened) &&
+           !memcmp(state_disc.key,reopened.key,sizeof(reopened.key)) && np_file_state_menu_bind(&reopened)) {
+            NpStateMenuDiscSlot current_disc=NULL;
+#if NP_CD_SWAP
+            if(reopened.discs>1) {
+                current_disc=np_cd_swap_checkpoint_disc;
+                np_cd_swap.reserved[0]=NP_STATE_MENU_SAMPLE_PAD_ADDR;
+                np_cd_swap.reserved[1]=NP_STATE_MENU_DISC_TICK_ADDR;
+            }
+#endif
             FlushCache(0);FlushCache(2);
-            ((NpStateMenuBind)(uintptr_t)NP_STATE_MENU_BIND_ADDR)(state_disc,np_audio_records,
-                (volatile uint32_t *)np_dma_raster_cost);
+            ((NpStateMenuBind)(uintptr_t)NP_STATE_MENU_BIND_ADDR)(&reopened,np_audio_records,
+                (volatile uint32_t *)np_dma_raster_cost,current_disc);
             *(NpStateMenuRequest *)NP_IGR_MENU_STATE_REQUEST=(NpStateMenuRequest)(uintptr_t)NP_STATE_BENCH_MENU_REQUEST_ADDR;
-            trace("PSXCORE checkpoint-menu=enabled save-slot=RAYSTATE.BIN\n");
+            trace("PSXCORE checkpoint-menu=enabled storage=library\n");
         }
 #endif
 #if NP_IGR_DISC_MENU

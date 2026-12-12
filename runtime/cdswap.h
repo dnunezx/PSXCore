@@ -17,6 +17,9 @@ extern char np_cd_swap_begin[],np_cd_swap_end[];
 extern void np_cd_swap_input(void);
 /* Native active-low report byte order, slot-zero player 1 only. No RPC here. */
 void np_cd_swap_buttons(unsigned char *first,unsigned char *second,unsigned port);
+#if NP_STATE_MENU
+int np_cd_swap_checkpoint_disc(void);
+#endif
 
 #if NP_IGR_DISC_MENU
 typedef struct {

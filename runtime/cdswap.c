@@ -19,13 +19,24 @@ static CODE int ready(void) {
     return WORD(0x507920u)==1 && WORD(0x527930u)==1 && !WORD(0x85aa80u) &&
         !WORD(0x85aa84u) && WORD(0x85aa94u)==UINT32_MAX && WORD(0x85cac4u)==UINT32_MAX;
 }
-#if NP_IGR_DISC_MENU
+#if NP_IGR_DISC_MENU || NP_STATE_MENU
 static CODE int menu_ready(volatile NpCdSwap *c,volatile NpCdSwapRuntime *s) {
     return c->magic==NP_CD_SWAP_MAGIC && c->version==1 && c->bytes==sizeof(*c) &&
         c->ready==1 && c->count>=2 && c->count<=4 && c->current<c->count &&
         c->initial<c->count && s->enabled && !s->rejected;
 }
+#endif
 
+#if NP_STATE_MENU
+CODE int np_cd_swap_checkpoint_disc(void) {
+    volatile NpCdSwap *c=UNCACHED(&np_cd_swap);
+    volatile NpCdSwapRuntime *s=UNCACHED(&np_cd_swap_runtime);
+    if(!menu_ready(c,s) || c->request!=c->completed || c->owns_lid || c->result<0)return -1;
+    return (c->initial+c->current)%c->count;
+}
+#endif
+
+#if NP_IGR_DISC_MENU
 CODE int np_cd_swap_menu_read(NpCdSwapMenuState *state) {
     volatile NpCdSwap *c=UNCACHED(&np_cd_swap);
     volatile NpCdSwapRuntime *s=UNCACHED(&np_cd_swap_runtime);
@@ -67,8 +78,16 @@ CODE void np_cd_swap_buttons(unsigned char *first,unsigned char *second,unsigned
     volatile NpCdSwapRuntime *s=UNCACHED(&np_cd_swap_runtime);
     if(c->magic!=NP_CD_SWAP_MAGIC || c->version!=1 || c->bytes!=sizeof(*c) ||
        c->ready!=1 || c->count<2 || c->count>4 || !s->enabled || s->rejected || port ||
-       second!=first+1 || first[-2] || (first[-1]!=0x41 && first[-1]!=0x73 && first[-1]!=0x79) ||
-       WORD(0x70003738u))return;
+       second!=first+1 || first[-2] || (first[-1]!=0x41 && first[-1]!=0x73 && first[-1]!=0x79)
+#if !NP_STATE_MENU
+       || WORD(0x70003738u)
+#endif
+       )return;
+#if NP_STATE_MENU
+    if(c->reserved[0])
+        ((void (*)(unsigned char *,unsigned char *,unsigned))(uintptr_t)c->reserved[0])(first,second,port);
+    if(WORD(0x70003738u))return;
+#endif
     uint32_t pressed=(~((uint32_t)*first<<8 | *second))&65535u;
     c->buttons=pressed;
     if(c->input_visits!=UINT32_MAX)++c->input_visits;
@@ -142,5 +161,11 @@ failed:
     s->phase=4;s->final_cd=HALF(0x59c200u);c->result=s->result;c->completed=c->request;
 done:
     __asm__ volatile("sync":::"memory");++s->sequence;
+#if NP_STATE_MENU
+    /* Keep the native caller's return address and stack unchanged. The swap
+     * shim has saved the frontend registers before reaching this boundary. */
+    if(c->reserved[1] && s->enabled && !s->rejected)
+        ((void (*)(void))(uintptr_t)c->reserved[1])();
+#endif
 }
 #endif
