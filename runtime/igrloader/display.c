@@ -38,6 +38,10 @@ enum { DISPLAY_BLEND=1, DISPLAY_TRIM=2 };
 unsigned np_display_buffer_override;
 static unsigned mask_preset,blend_active,mode_seen,smoothing_selected;
 static uint64_t last_pmode;
+static struct {
+    uint64_t buffer,display,pmode;
+    unsigned smode2,valid;
+} position_frame;
 
 #ifdef NP_DISPLAY_TEST
 extern uint32_t np_display_read_word(uint32_t address);
@@ -166,30 +170,36 @@ int np_display_width_available(int adjustment) {
     return scaled_width(display,-1)!=display || scaled_width(display,1)!=display;
 }
 
-static uint64_t positioned(uint64_t display) {
-    if(!np_display_position_available())return display;
+static uint64_t position_display(uint64_t display,int offset_x,int offset_y,unsigned smode2) {
     /* Apply the saved offset in native pixel units so resizing does not
      * also move the center chosen by the position slider. */
     int magh=(int)((display>>23)&15)+1;
     display=scaled_width(display,np_display_settings.width);
     int x=(int)(display&0xfff);
     int y=(int)((display>>12)&0x7ff);
-    int field_step=(np_display_read_word(NATIVE_SMODE2)&1)?2:1;
-    x+=np_display_settings.x*magh;
-    y+=np_display_settings.y*field_step;
+    int field_step=(smode2&1)?2:1;
+    x+=offset_x*magh;
+    y+=offset_y*field_step;
     return (display&~UINT64_C(0x7fffff)) |
         clamp_position(x,0xfff) | (uint64_t)clamp_position(y,0x7ff)<<12;
 }
 
-static int direct_scanout(uint64_t display,uint64_t buffer) {
-    unsigned format=(unsigned)((buffer>>15)&31);
-    return np_display_position_available() && !(np_display_read_word(NATIVE_SMODE2)&1) &&
-        !(display>>27&3) && !(buffer&511) && (format==2 || format==10) &&
-        (buffer>>9&63)==16 && (last_pmode&3)==1;
+static uint64_t positioned(uint64_t display) {
+    if(!np_display_position_available())return display;
+    return position_display(display,np_display_settings.x,np_display_settings.y,np_display_read_word(NATIVE_SMODE2));
 }
 
-static int trim_scanout(uint64_t *display,uint64_t *buffer) {
-    if(!direct_scanout(*display,*buffer))return 0;
+static int direct_surface(uint64_t display,uint64_t buffer,unsigned smode2,uint64_t pmode) {
+    unsigned format=(unsigned)((buffer>>15)&31);
+    return !(smode2&1) && !(display>>27&3) && !(buffer&511) && (format==2 || format==10) &&
+        (buffer>>9&63)==16 && (pmode&3)==1;
+}
+
+static int direct_scanout(uint64_t display,uint64_t buffer) {
+    return np_display_position_available() && direct_surface(display,buffer,np_display_read_word(NATIVE_SMODE2),last_pmode);
+}
+
+static int trim_window(uint64_t *display,uint64_t *buffer) {
     const uint8_t *trim=np_display_settings.trim;
     unsigned magh=(unsigned)(*display>>23&15)+1;
     unsigned left=trim[NP_TRIM_LEFT]*magh,top=trim[NP_TRIM_TOP];
@@ -202,6 +212,42 @@ static int trim_scanout(uint64_t *display,uint64_t *buffer) {
      * origin on the left/top, then shorten the window at both ends. */
     *display+=left+((uint64_t)top<<12)-((uint64_t)width<<32)-((uint64_t)height<<44);
     *buffer+=((uint64_t)trim[NP_TRIM_LEFT]<<32)+((uint64_t)top<<43);
+    return 1;
+}
+
+static int trim_scanout(uint64_t *display,uint64_t *buffer) {
+    return direct_scanout(*display,*buffer) && trim_window(display,buffer);
+}
+
+void np_display_capture_position(void) {
+    position_frame.valid=mode_seen && (last_pmode&3)!=0 && np_display_position_available();
+    position_frame.buffer=np_display_read_long(NATIVE_BUFFER);
+    position_frame.display=np_display_read_long(NATIVE_DISPLAY);
+    position_frame.smode2=np_display_read_word(NATIVE_SMODE2);
+    position_frame.pmode=last_pmode;
+}
+
+int np_display_position_picture(int x,int y,NpDisplayPositionPicture *picture) {
+    if(!position_frame.valid)return 0;
+    const uint64_t original=position_frame.display;
+    uint64_t buffer=position_frame.buffer;
+    uint64_t display=position_display(original,x,y,position_frame.smode2);
+    if(direct_surface(display,buffer,position_frame.smode2,position_frame.pmode))trim_window(&display,&buffer);
+    const unsigned page=buffer&511u, stride=(buffer>>9)&63u, format=(buffer>>15)&31u;
+    const unsigned page_rows=(format==2 || format==10)?64u:32u;
+    const unsigned u=(buffer>>32)&2047u, v=(buffer>>43)&2047u;
+    const unsigned span_x=((display>>32)&4095u)+1,span_y=((display>>44)&2047u)+1;
+    const unsigned magh=((display>>23)&15u)+1,magv=((display>>27)&3u)+1;
+    const unsigned width=(span_x+magh-1)/magh, height=(span_y+magv-1)/magv;
+    /* The native popup writes its alternating surfaces starting at GS
+     * pages 128 and 208. Read only game scanout entirely below them. */
+    if(format!=0 && format!=1 && format!=2 && format!=10)return 0;
+    if(width<32 || height<32 || !stride || stride>16 || u+width>stride*64 || v+height>512 ||
+       page+((v+height-1)/page_rows)*stride+(u+width-1)/64>=128)return 0;
+    *picture=(NpDisplayPositionPicture){page,stride,format,u,v,width,height,
+        (int)(display&4095u)-(int)(original&4095u),
+        (int)((display>>12)&2047u)-(int)((original>>12)&2047u),
+        span_x,span_y,((original>>32)&4095u)+1,((original>>44)&2047u)+1};
     return 1;
 }
 

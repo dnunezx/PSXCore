@@ -47,7 +47,7 @@ static const char *np_runtime_igr_menu_plan(const void *image,size_t bytes,
 }
 #if NP_IGR_DISPLAY_MENU
 static const char *np_runtime_igr_display_plan(uintptr_t mode,uintptr_t buffer,
-    uintptr_t prepare,uintptr_t loader_end,NpPatchSet *set) {
+    uintptr_t prepare,uintptr_t position,uintptr_t loader_end,NpPatchSet *set) {
     /* The native 28-slot LRU covers TBP 0x2400 through 0x3fff.
      * Keep 24 slots: change its initialization, victim, move and
      * all four invalidation loops together. */
@@ -63,10 +63,11 @@ static const char *np_runtime_igr_display_plan(uintptr_t mode,uintptr_t buffer,
         {0x2289c0,0x2ca2001c,0x2ca20018}
     };
     const unsigned cache_patches=sizeof(cache)/sizeof(*cache);
-    if(!set || set->count>NP_PATCH_LIMIT-3-cache_patches || loader_end>0xe0000 ||
+    if(!set || set->count>NP_PATCH_LIMIT-4-cache_patches || loader_end>0xe0000 ||
        mode<0x84000 || mode>=loader_end || buffer<0x84000 || buffer>=loader_end ||
        prepare<0x84000 || prepare>=loader_end || prepare==mode || prepare==buffer ||
-       mode==buffer || ((mode|buffer|prepare)&3))return "igr-display-layout";
+       position<0x84000 || position>=loader_end || position==mode || position==buffer || position==prepare ||
+       mode==buffer || ((mode|buffer|prepare|position)&3))return "igr-display-layout";
 
     /* The full POPS checksum has already passed. np_patch_apply checks
      * the native instructions, file bounds and overlaps before modifying POPS. */
@@ -82,6 +83,9 @@ static const char *np_runtime_igr_display_plan(uintptr_t mode,uintptr_t buffer,
     const uint32_t old_prepare=0x0c0898e8;
     const uint32_t new_prepare=0x0c000000u|((uint32_t)prepare>>2);
     if(!error)error=np_patch_add(&candidate,0x22893c,&old_prepare,&new_prepare,sizeof(old_prepare));
+    const uint32_t old_position[]={0x0c085120u,0xac400010u};
+    const uint32_t new_position[]={0x0c000000u|((uint32_t)position>>2),0xac400010u};
+    if(!error)error=np_patch_add(&candidate,0x228a7c,old_position,new_position,sizeof(old_position));
     for(unsigned i=0;i<cache_patches && !error;++i)
         error=np_patch_add(&candidate,cache[i][0],&cache[i][1],&cache[i][2],sizeof(uint32_t));
     if(!error)*set=candidate;

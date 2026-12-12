@@ -18,6 +18,7 @@ NpCdSwapMenuBindings np_igr_menu_discs;
 #if NP_IGR_DISPLAY_MENU
 #include "display.h"
 #include "menu_display_art.h"
+#include "menu_position_art.h"
 #endif
 
 #if NP_HAS_STATE_MENU
@@ -68,6 +69,9 @@ enum {
     LIBRARY_USE,
     SAVE_STATE,
     LOAD_STATE,
+#if NP_IGR_DISPLAY_MENU
+    DISPLAY_POSITION_PREVIEW=28,
+#endif
 #if NP_STATE_MENU
     SAVE_SLOT_FIRST=32,
     LOAD_SLOT_FIRST=SAVE_SLOT_FIRST+NP_FILE_STATE_SLOTS,
@@ -141,6 +145,29 @@ static unsigned menu_choices(unsigned choices[MAX_MENU_CHOICES]) {
 static int display_save_result;
 static int library_save_result;
 static unsigned library_edit,library_result_row;
+static unsigned position_return;
+static int position_x,position_y,position_error;
+
+static int position_step(int value,int delta,int limit) {
+    const int requested=value+delta;
+    return requested>=-limit && requested<=limit?requested:value;
+}
+
+static void position_input(volatile uint32_t *menu,uint32_t buttons) {
+    if(buttons&CONFIRM) {
+        np_display_settings.x=position_x;
+        np_display_settings.y=position_y;
+        display_save_result=0;
+    }
+    if(buttons&(CONFIRM|CANCEL)) {
+        menu[5]=position_return;
+        return;
+    }
+    const int dx=((buttons&RIGHT)!=0)-((buttons&LEFT)!=0);
+    const int dy=((buttons&DOWN)!=0)-((buttons&UP)!=0);
+    position_x=position_step(position_x,dx,NP_DISPLAY_X_LIMIT);
+    position_y=position_step(position_y,dy,NP_DISPLAY_Y_LIMIT);
+}
 
 static unsigned step_preset(unsigned current,int delta) {
     if(current>=NP_DISPLAY_CUSTOM)return delta<0?NP_DISPLAY_CRT:NP_DISPLAY_SHARP;
@@ -148,6 +175,11 @@ static unsigned step_preset(unsigned current,int delta) {
 }
 
 static void display_input(volatile uint32_t *menu,unsigned choice,uint32_t buttons) {
+    if(choice==DISPLAY_POSITION_PREVIEW) {
+        position_input(menu,buttons);
+        return;
+    }
+    if(buttons)position_error=0;
     unsigned first=DISPLAY_PRESET,last=np_display_profile_state?DISPLAY_LIBRARY:DISPLAY_RESET;
     unsigned parent=DISPLAY;
     if(choice>=LIBRARY_PRESET) {
@@ -228,11 +260,22 @@ static void display_input(volatile uint32_t *menu,unsigned choice,uint32_t butto
             return;
         case DISPLAY_HORIZONTAL:
         case DISPLAY_VERTICAL: {
-            if(!delta || !np_display_position_available())return;
-            int32_t *position=choice==DISPLAY_HORIZONTAL?&np_display_settings.x:&np_display_settings.y;
-            int limit=choice==DISPLAY_HORIZONTAL?NP_DISPLAY_X_LIMIT:NP_DISPLAY_Y_LIMIT;
-            if(*position+delta < -limit || *position+delta > limit)return;
-            *position+=delta;
+            if(!delta && !(buttons&CONFIRM))return;
+            const int horizontal=choice==DISPLAY_HORIZONTAL;
+            position_x=position_step(np_display_settings.x,horizontal?delta:0,NP_DISPLAY_X_LIMIT);
+            position_y=position_step(np_display_settings.y,horizontal?0:delta,NP_DISPLAY_Y_LIMIT);
+            NpDisplayPositionPicture picture;
+            if(np_display_position_picture(position_x,position_y,&picture)) {
+                position_return=choice;
+                menu[5]=DISPLAY_POSITION_PREVIEW;
+                return;
+            }
+            if(!delta || !np_display_position_available()) {
+                position_error=1;
+                return;
+            }
+            np_display_settings.x=position_x;
+            np_display_settings.y=position_y;
             break;
         }
         case DISPLAY_WIDTH: {
@@ -282,7 +325,7 @@ uint32_t np_igr_menu_buttons(volatile uint32_t *menu) {
     if(slot_picker(choice) && state_slots)return slot_input(menu,choice,buttons);
 #endif
 #if NP_IGR_DISPLAY_MENU
-    if(choice>=DISPLAY_PRESET && choice<=LIBRARY_USE) {
+    if(choice==DISPLAY_POSITION_PREVIEW || (choice>=DISPLAY_PRESET && choice<=LIBRARY_USE)) {
         display_input(menu,choice,buttons);
         return 0;
     }
@@ -475,10 +518,10 @@ static void extended_panel(void) {
 }
 
 #if NP_IGR_DISPLAY_MENU
-static void position_value(int y,int value,int signed_value,uint32_t background) {
+static void position_value(int right,int y,int value,int signed_value,uint32_t background) {
     unsigned magnitude=(unsigned)(value<0?-value:value);
     const NpMenuLabel *ones=display_digits[magnitude%10];
-    int x=518-(int)ones->width;
+    int x=right-(int)ones->width;
     label(x,y,MUTED,background,ones);
     if(magnitude>=10) {
         const NpMenuLabel *tens=display_digits[magnitude/10];
@@ -508,6 +551,28 @@ static void display_panel(const NpMenuLabel *title) {
     label(320-(int)np_menu_display_controls.width/2,343,MUTED,PANEL,&np_menu_display_controls);
 }
 
+static void draw_position_preview(void) {
+    const int x=32,y=24,width=576,height=344;
+    np_menu_rect(0,0,640,448,PANEL);
+    NpDisplayPositionPicture picture;
+    if(np_display_position_picture(position_x,position_y,&picture) &&
+       np_menu_position_draw(&picture,x,y,width,height)) {
+        /* These marks stay fixed while the game image is positioned. */
+        for(unsigned i=0;i<4;++i) {
+            const int right=i&1u, bottom=i&2u;
+            const int gx=x+(right?width-2:0),gy=y+(bottom?height-2:0);
+            np_menu_rect(gx-(right?14:0),gy,16,2,ACCENT);
+            np_menu_rect(gx,gy-(bottom?14:0),2,16,ACCENT);
+        }
+    } else label(320-(int)np_position_unavailable.width/2,205,MUTED,PANEL,&np_position_unavailable);
+    frame(115,382,410,50,2,EDGE,PANEL);
+    label(176,391,INK,PANEL,&np_menu_horizontal);
+    position_value(286,391,position_x,1,PANEL);
+    label(342,391,INK,PANEL,&np_menu_vertical);
+    position_value(450,391,position_y,1,PANEL);
+    label(320-(int)np_position_controls.width/2,410,MUTED,PANEL,&np_position_controls);
+}
+
 static void draw_display(unsigned choice) {
     const NpMenuLabel *positions[]={&np_menu_horizontal,&np_menu_vertical};
     int values[]={np_display_settings.x,np_display_settings.y};
@@ -523,7 +588,7 @@ static void draw_display(unsigned choice) {
         int y=first+(2+(int)i)*spacing;
         uint32_t background=draw_row(y,row_height,positions[i],position_ok?NULL:unavailable,
             choice==DISPLAY_HORIZONTAL+i);
-        if(position_ok)position_value(y+(row_height-12)/2,values[i],1,background);
+        if(position_ok)position_value(518,y+(row_height-12)/2,values[i],1,background);
     }
     int width=np_display_settings.width;
     const NpMenuLabel *width_label=unavailable;
@@ -551,6 +616,10 @@ static void draw_display(unsigned choice) {
         draw_row(first+9*spacing,row_height,&np_menu_library_default,preset_label(np_display_profile.library_preset),
             choice==DISPLAY_LIBRARY);
     }
+    if(position_error) {
+        np_menu_rect(99,340,442,17,PANEL);
+        label(320-(int)np_position_unavailable.width/2,343,MUTED,PANEL,&np_position_unavailable);
+    }
 }
 
 static void draw_screen_fit(unsigned choice) {
@@ -563,7 +632,7 @@ static void draw_screen_fit(unsigned choice) {
         int y=128+(int)edge*38;
         uint32_t background=draw_row(y,34,edges[edge],available?NULL:&np_menu_unavailable,
             choice==FIT_LEFT+edge);
-        if(available)position_value(y+11,np_display_settings.trim[edge],0,background);
+        if(available)position_value(518,y+11,np_display_settings.trim[edge],0,background);
     }
     menu_row(280,&np_menu_reset_trim,NULL,choice==FIT_RESET);
 }
@@ -625,6 +694,10 @@ static void draw_slots(unsigned choice) {
 static int draw_extended_menu(unsigned choice) {
 #if NP_IGR_DISPLAY_MENU
     np_display_prepare_scanlines();
+    if(choice==DISPLAY_POSITION_PREVIEW) {
+        draw_position_preview();
+        return 1;
+    }
     if(choice>=DISPLAY_PRESET && choice<=LIBRARY_USE) {
         if(choice>=LIBRARY_PRESET)draw_library(choice);
         else if(choice>=FIT_LEFT)draw_screen_fit(choice);

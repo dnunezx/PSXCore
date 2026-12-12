@@ -4,7 +4,7 @@
     .set noreorder
     .set noat
 
-    .macro NP_DISPLAY_HOOK name,helper
+    .macro NP_DISPLAY_HOOK name,helper,tail=0
     .globl \name
 \name:
     addiu $sp,$sp,-320
@@ -54,11 +54,18 @@
     lq $15,240($sp)
     lq $24,256($sp)
     lq $25,272($sp)
+    .if \tail
+    j \tail
+    .else
     jr $ra
+    .endif
     addiu $sp,$sp,320
     .endm
 
     NP_DISPLAY_HOOK np_display_mode_hook,np_display_publish_mode
+    /* The in-game return chord has matched, and the gameplay surface is
+     * still selected. Capture it before the native menu changes video mode. */
+    NP_DISPLAY_HOOK np_display_position_hook,np_display_capture_position,0x214480
 
     .globl np_display_buffer_hook
 np_display_buffer_hook:

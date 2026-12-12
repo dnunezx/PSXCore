@@ -1404,7 +1404,7 @@ int main(int argc,char **argv) {
 #if NP_IGR_DISPLAY_MENU
         menu_input=NP_IGR_MENU_INPUT;
         error=np_runtime_igr_display_plan(NP_DISPLAY_MODE_HOOK,NP_DISPLAY_BUFFER_HOOK,
-            NP_DISPLAY_PREPARE_HOOK,NP_IGR_LOADER_END,&patch_set);
+            NP_DISPLAY_PREPARE_HOOK,NP_DISPLAY_POSITION_HOOK,NP_IGR_LOADER_END,&patch_set);
         if(error) {
             trace("PSXCORE rejected=%s\n",error);
             goto rejected;

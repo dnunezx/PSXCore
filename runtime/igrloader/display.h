@@ -17,5 +17,12 @@ void np_display_apply(void);
 void np_display_prepare_scanlines(void);
 void np_display_publish_mode(uint64_t pmode);
 void np_display_publish_buffer(uint64_t buffer);
+typedef struct {
+    unsigned page,stride,format,u,v,width,height;
+    int left,top,span_x,span_y,original_span_x,original_span_y;
+} NpDisplayPositionPicture;
+void np_display_capture_position(void);
+int np_display_position_picture(int x,int y,NpDisplayPositionPicture *picture);
+int np_menu_position_draw(const NpDisplayPositionPicture *picture,int x,int y,int width,int height);
 
 #endif
