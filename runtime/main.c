@@ -1383,8 +1383,6 @@ int main(int argc,char **argv) {
            || NP_DISPLAY_PROFILE+sizeof(NpDisplayProfile)>NP_IGR_LOADER_END
            || NP_DISPLAY_PROFILE_STATE<NP_IGR_LOADER_ENTRY || NP_DISPLAY_PROFILE_STATE%4
            || NP_DISPLAY_PROFILE_STATE+4>NP_IGR_LOADER_END
-           || NP_DISPLAY_UPLOAD_PENDING<NP_IGR_LOADER_ENTRY || NP_DISPLAY_UPLOAD_PENDING%4
-           || NP_DISPLAY_UPLOAD_PENDING+4>NP_IGR_LOADER_END
 #endif
 #if NP_STATE_BENCH || NP_STATE_MENU
            || NP_IGR_MENU_STATE_REQUEST<NP_IGR_LOADER_ENTRY
@@ -1408,7 +1406,7 @@ int main(int argc,char **argv) {
 #if NP_IGR_DISPLAY_MENU
         menu_input=NP_IGR_MENU_INPUT;
         error=np_runtime_igr_display_plan(NP_DISPLAY_MODE_HOOK,NP_DISPLAY_BUFFER_HOOK,
-            NP_DISPLAY_PREPARE_HOOK,NP_DISPLAY_POSITION_HOOK,NP_IGR_LOADER_END,&patch_set);
+            NP_DISPLAY_POSITION_HOOK,NP_IGR_LOADER_END,&patch_set);
         if(error) {
             trace("PSXCORE rejected=%s\n",error);
             goto rejected;
@@ -1595,8 +1593,6 @@ int main(int argc,char **argv) {
         if(file_launch && !np_file_probe_only) {
             NpDisplayProfile *profile=(void *)NP_DISPLAY_PROFILE;
             *(unsigned *)NP_DISPLAY_PROFILE_STATE=np_file_load_display(profile);
-            *(unsigned *)NP_DISPLAY_UPLOAD_PENDING=
-                profile->settings.scanlines && profile->settings.scanlines<=NP_SCANLINES_STRONG;
         }
 #endif
 #if NP_STATE_BENCH

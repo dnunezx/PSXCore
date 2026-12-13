@@ -2,8 +2,7 @@
 #include "psxcore_file.h"
 #include "menu_gif.h"
 
-/* The final two GS pages sit above the 192x304 display scanline plane in
- * POPS's reserved 256 KiB. A 128x64 PSMCT16 atlas fits in those pages. */
+/* The 128x64 PSMCT16 atlas fits in the final two reserved GS pages. */
 enum {
     ATLAS_BASE=0x3fc0, ATLAS_WIDTH=128, ATLAS_HEIGHT=64,
     MINI_WIDTH=32, MINI_HEIGHT=20

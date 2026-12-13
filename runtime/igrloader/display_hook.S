@@ -69,7 +69,7 @@
 
     .globl np_display_buffer_hook
 np_display_buffer_hook:
-    /* Scanout blending and trimming need special handling when requested.
+    /* Scanout trimming needs special handling when requested.
      * Replay the two stock writes directly for ordinary buffer updates. */
     addiu $sp,$sp,-16
     sq $a1,0($sp)
@@ -85,19 +85,3 @@ np_display_override_buffer_tail:
     addiu $sp,$sp,16
 
     NP_DISPLAY_HOOK np_display_override_buffer,np_display_publish_buffer
-
-    .globl np_display_prepare_hook
-np_display_prepare_hook:
-    lui $v0,%hi(np_display_upload_pending)
-    lw $v0,%lo(np_display_upload_pending)($v0)
-    beqz $v0,1f
-    nop
-    addiu $sp,$sp,-16
-    sd $ra,0($sp)
-    jal np_display_prepare_scanlines
-    nop
-    ld $ra,0($sp)
-    addiu $sp,$sp,16
-1:
-    j 0x2263a0
-    nop

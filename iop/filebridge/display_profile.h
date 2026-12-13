@@ -104,27 +104,29 @@ static int read_display_record(const char *path,DisplayRecord *record) {
 
     memset(record,0,sizeof(*record));
     memcpy(record,encoded,payload);
+    unsigned max_scanlines=1;
     switch(record->magic) {
     case DISPLAY_RECORD_V1:
         if(payload!=DISPLAY_V1_PAYLOAD)return 0;
         break;
     case DISPLAY_RECORD_V2:
+        if(payload!=DISPLAY_V3_PAYLOAD)return 0;
+        break;
     case DISPLAY_RECORD_V3:
     case DISPLAY_RECORD_BEAM:
         if(payload!=DISPLAY_V3_PAYLOAD)return 0;
+        max_scanlines=record->magic==DISPLAY_RECORD_V3?3:4;
         break;
     case DISPLAY_RECORD_FIT:
     case DISPLAY_RECORD_INHERIT:
         if(payload!=DISPLAY_PAYLOAD)return 0;
+        max_scanlines=record->magic==DISPLAY_RECORD_FIT?4:0;
         break;
     default:
         return 0;
     }
-    if(record->magic==DISPLAY_RECORD_V1 || record->magic==DISPLAY_RECORD_V2) {
-        if(record->settings.scanlines>1)return 0;
-        if(record->settings.scanlines)record->settings.scanlines=NP_SCANLINES_MEDIUM;
-    }
-    if(record->magic==DISPLAY_RECORD_V3 && record->settings.scanlines>NP_SCANLINES_STRONG)return 0;
+    if(record->settings.reserved_scanlines>max_scanlines)return 0;
+    record->settings.reserved_scanlines=0;
     return np_display_settings_valid(&record->settings);
 }
 
@@ -161,7 +163,7 @@ static int write_display_record(char *path,const NpDisplaySettings *settings,int
        !memcmp(settings,&current.settings,sizeof(*settings)))return flush();
 
     static const uint8_t no_trim[NP_TRIM_COUNT];
-    uint32_t magic=settings->scanlines==NP_SCANLINES_BEAM?DISPLAY_RECORD_BEAM:DISPLAY_RECORD_V3;
+    uint32_t magic=DISPLAY_RECORD_V3;
     unsigned payload=DISPLAY_V3_PAYLOAD;
     if(inherit || memcmp(settings->trim,no_trim,sizeof(no_trim))) {
         magic=inherit?DISPLAY_RECORD_INHERIT:DISPLAY_RECORD_FIT;
@@ -190,9 +192,9 @@ static int load_display_profile(NpDisplayProfile *profile) {
     if(library<0)return library;
     NpDisplayProfile loaded={0};
     if(library) {
-        loaded.library_preset=np_display_get_preset(&record.settings);
-        if(loaded.library_preset==NP_DISPLAY_CUSTOM || record.magic==DISPLAY_RECORD_INHERIT)return -EINVAL;
-        np_display_set_preset(&loaded.settings,loaded.library_preset);
+        if(record.magic==DISPLAY_RECORD_INHERIT)return -EINVAL;
+        loaded.library_smoothing=record.settings.smoothing;
+        loaded.settings.smoothing=loaded.library_smoothing;
     }
     display_profile_path(path);
     int game=latest_display_record(path,&record);
@@ -214,11 +216,9 @@ static int display_profile(unsigned command,const void *arg,unsigned arglen,void
         if(!np_display_settings_valid(&settings))return -EINVAL;
         break;
     case NP_FILE_CTL_DISPLAY_SAVE_LIBRARY: {
-        uint32_t preset;
-        if(!arg || arglen!=sizeof(preset) || size)return -EINVAL;
-        memcpy(&preset,arg,sizeof(preset));
-        if(preset>=NP_DISPLAY_CUSTOM)return -EINVAL;
-        np_display_set_preset(&settings,preset);
+        if(!arg || arglen!=sizeof(settings.smoothing) || size)return -EINVAL;
+        memcpy(&settings.smoothing,arg,sizeof(settings.smoothing));
+        if(settings.smoothing>1)return -EINVAL;
         break;
     }
     case NP_FILE_CTL_DISPLAY_USE_LIBRARY:

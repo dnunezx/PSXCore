@@ -1162,7 +1162,7 @@ int np_file_load_display(NpDisplayProfile *profile) {
         &loaded,sizeof(loaded));
     if((state!=NP_DISPLAY_READY && state!=NP_DISPLAY_RESTORED) ||
        !np_display_settings_valid(&loaded.settings) ||
-       loaded.library_preset>=NP_DISPLAY_CUSTOM)return NP_DISPLAY_UNAVAILABLE;
+       loaded.library_smoothing>1)return NP_DISPLAY_UNAVAILABLE;
     *profile=loaded;
     return state;
 }
