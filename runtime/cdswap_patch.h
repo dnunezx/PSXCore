@@ -18,6 +18,7 @@ static const char *np_runtime_cd_swap_plan(const void *image,size_t bytes,const 
     const uint32_t windows[][2]={{0x20c010,0x20c0d8},{0x2289e0,0x228ad4},{0x237798,0x237814}};
     for(unsigned i=0;i<set->count;++i)for(unsigned j=0;j<3;++j){
         const NpPatch *p=&set->items[i];
+        if(p->address>=windows[j][1] || (uint64_t)p->address+p->length<=windows[j][0])continue;
 #if NP_IGR_RETURN
         /* IGR is planned first against the original native input context.
          * Our transparent interceptor still calls that menu handler. Admit
@@ -27,8 +28,18 @@ static const char *np_runtime_cd_swap_plan(const void *image,size_t bytes,const 
         if(p->address==0x20c0a4 && p->length==8 &&
            !memcmp(p->expected,quit_expected,8) &&
            !memcmp(p->replacement,quit_replacement,8))continue;
+#if NP_IGR_DISPLAY_MENU
+        /* Both swap input paths still enter the native handler at 0x2289e0.
+         * Its position preview captures the frame, then tail-calls 0x214480.
+         * Admit only this build's exact call and unchanged delay slot. */
+        const uint32_t position_expected[2]={0x0c085120u,0xac400010u};
+        const uint32_t position_replacement[2]={0x0c000000u|(NP_DISPLAY_POSITION_HOOK>>2),0xac400010u};
+        if(p->address==0x228a7c && p->length==8 &&
+           !memcmp(p->expected,position_expected,8) &&
+           !memcmp(p->replacement,position_replacement,8))continue;
 #endif
-        if(p->address<windows[j][1] && windows[j][0]<(uint64_t)p->address+p->length)return "cd-swap-overlap";
+#endif
+        return "cd-swap-overlap";
     }
     NpPatchSet candidate=*set;
     const char *error=np_runtime_cd_swap_context_plan(image,bytes,elf,boot,tail,code_end,end,record,record_end,state,helper,&candidate);

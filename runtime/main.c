@@ -30,9 +30,6 @@ extern char np_cd_order_begin[],np_cd_order_end[];
 #include "gamepatches.h"
 #include "saveguards.h"
 #include "gtenative_three_patch.h"
-#if NP_CD_SWAP
-#include "cdswap_patch.h"
-#endif
 #ifndef NP_IGR_WAIT
 #define NP_IGR_WAIT 0
 #endif
@@ -135,6 +132,9 @@ extern unsigned char np_igr_loader_blob[];
 extern unsigned int size_np_igr_loader_blob;
 _Static_assert(NP_IGR_LOADER_ENTRY==0x84000,"IGR loader entry");
 _Static_assert(NP_IGR_LOADER_END<=0xe0000,"IGR loader private stack overlap");
+#endif
+#if NP_CD_SWAP
+#include "cdswap_patch.h"
 #endif
 #include <sifrpc.h>
 #include <iopcontrol.h>

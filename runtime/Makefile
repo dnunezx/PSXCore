@@ -107,6 +107,7 @@ NP_IGR_QUIT_PROBE ?= 0
 NP_IGR_RETURN ?= 1
 ifeq ($(NP_IGR_RETURN),1)
 EE_OBJS += igrloader_blob.o igr.o
+main.o: igrloader_symbols.h igrmenu.h
 endif
 NP_CD_OBSERVE ?= 0
 NP_CD_SWAP ?= 1
